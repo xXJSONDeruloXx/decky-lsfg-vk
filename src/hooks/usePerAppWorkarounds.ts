@@ -37,7 +37,7 @@ interface PendingSliderUpdate {
 }
 
 export interface WorkaroundSnapshot {
-  steam: SteamLaunchOptionsSnapshot;
+  steam: SteamLaunchOptionsSnapshot | null;
   state: WorkaroundState;
   wrapperPath: string;
   wrapperOwned: boolean;
@@ -58,7 +58,7 @@ function asError(error: unknown): Error {
 }
 
 function makeSnapshot(
-  steam: SteamLaunchOptionsSnapshot,
+  steam: SteamLaunchOptionsSnapshot | null,
   result: Awaited<ReturnType<typeof getWorkaroundState>>,
   nonSteam: boolean,
 ): WorkaroundSnapshot {
@@ -69,7 +69,7 @@ function makeSnapshot(
     state: result.state,
     wrapperPath,
     wrapperOwned: result.wrapper_owned === true,
-    integrationInstalled: isWrapperIntegrationInstalled(steam, nonSteam, wrapperPath),
+    integrationInstalled: steam === null || isWrapperIntegrationInstalled(steam, nonSteam, wrapperPath),
     commandTokenAdded: result.command_token_added === true,
   };
 }
@@ -78,10 +78,11 @@ async function adoptWorkaroundState(
   appId: string,
   nonSteam: boolean,
   wrapperPath: string,
+  launchOptionsManaged: boolean,
 ): Promise<WorkaroundSnapshot> {
   let integration: Awaited<ReturnType<typeof installWrapperIntegration>> | null = null;
   try {
-    integration = await installWrapperIntegration(Number(appId), nonSteam, wrapperPath, false);
+    integration = await installWrapperIntegration(Number(appId), nonSteam, wrapperPath, false, launchOptionsManaged);
     const finalized = await setWorkaroundState(
       appId,
       DEFAULT_WORKAROUND_STATE,
@@ -120,18 +121,18 @@ export function usePerAppWorkarounds(appId: string, nonSteam: boolean): PerAppWo
   const numericAppId = Number(appId);
 
   const loadSnapshot = useCallback(async () => {
-    const [result, steam] = await Promise.all([
-      getWorkaroundState(appId),
-      readSteamLaunchOptions(numericAppId, nonSteam),
-    ]);
+    const result = await getWorkaroundState(appId);
     if (!result.success) throw new Error(result.error || "Could not read workaround state");
     if (!result.state) {
       return adoptWorkaroundState(
         appId,
         nonSteam,
         result.wrapper_path || getDefaultWrapperPath(),
+        result.launch_options_managed === true,
       );
     }
+    // A managed launcher owns integration. Skip Steam reads and subscriptions.
+    const steam = result.launch_options_managed ? null : await readSteamLaunchOptions(numericAppId, nonSteam);
     return makeSnapshot(steam, result, nonSteam);
   }, [appId, nonSteam, numericAppId]);
 
@@ -158,31 +159,6 @@ export function usePerAppWorkarounds(appId: string, nonSteam: boolean): PerAppWo
     setStatus("loading");
     setSnapshot(null);
     setError(null);
-    let unsubscribe = () => {};
-    try {
-      unsubscribe = subscribeSteamLaunchOptions(
-        numericAppId,
-        nonSteam,
-        (steam) => {
-          if (!active) return;
-          setSnapshot((current) => current ? {
-            ...current,
-            steam,
-            integrationInstalled: isWrapperIntegrationInstalled(steam, nonSteam, current.wrapperPath),
-          } : current);
-        },
-        (subscriptionError) => {
-          if (!active) return;
-          setStatus("error");
-          setError(subscriptionError.message);
-        },
-      );
-    } catch (subscriptionError) {
-      if (active) {
-        setStatus("error");
-        setError(asError(subscriptionError).message);
-      }
-    }
     void loadSnapshot()
       .then((next) => { if (active) applySnapshot(next); })
       .catch((readError) => {
@@ -191,11 +167,34 @@ export function usePerAppWorkarounds(appId: string, nonSteam: boolean): PerAppWo
           setError(asError(readError).message);
         }
       });
-    return () => {
-      active = false;
-      unsubscribe();
+    return () => { active = false; };
+  }, [applySnapshot, loadSnapshot]);
+
+  const watchSteam = snapshot?.steam?.appId === numericAppId && snapshot.steam.nonSteam === nonSteam;
+  useEffect(() => {
+    if (!watchSteam) return;
+    const onError = (reason: Error) => {
+      setStatus("error");
+      setError(reason.message);
     };
-  }, [applySnapshot, loadSnapshot, nonSteam, numericAppId]);
+    try {
+      return subscribeSteamLaunchOptions(
+        numericAppId,
+        nonSteam,
+        (steam) => {
+          setSnapshot((current) => current ? {
+            ...current,
+            steam,
+            integrationInstalled: isWrapperIntegrationInstalled(steam, nonSteam, current.wrapperPath),
+          } : current);
+        },
+        onError,
+      );
+    } catch (reason) {
+      onError(asError(reason));
+      return undefined;
+    }
+  }, [nonSteam, numericAppId, watchSteam]);
 
   const persistUpdate = useCallback(async (field: WorkaroundField, value: boolean | number): Promise<boolean> => {
     const current = snapshot;

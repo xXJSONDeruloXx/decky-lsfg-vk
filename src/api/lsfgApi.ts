@@ -66,6 +66,7 @@ export interface WorkaroundStateResult extends ApiResult {
   wrapper_owned?: boolean;
   command_token_added?: boolean;
   non_steam?: boolean;
+  launch_options_managed?: boolean;
 }
 
 export interface WorkaroundApp {
@@ -77,6 +78,7 @@ export interface WorkaroundApp {
 export interface WorkaroundAppsResult extends ApiResult {
   apps?: WorkaroundApp[];
   wrapper_path?: string;
+  launch_options_managed?: boolean;
 }
 
 export interface GameConfigsResult extends ApiResult {

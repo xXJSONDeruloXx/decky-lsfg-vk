@@ -217,3 +217,10 @@ test("launch option write failure rolls back the original value", async () => {
     else (globalThis as Record<string, unknown>).SteamClient = previousSteamClient;
   }
 });
+
+test("managed setup needs no Steam API and preserves token ownership", async () => {
+  for (const shortcut of [false, true]) {
+    const result = await installWrapperIntegration(42, shortcut, wrapper, true, true);
+    assert.deepEqual(result, { changed: false, snapshot: null, commandTokenAdded: true });
+  }
+});

@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from .base_service import BaseService
 from .constants import WRAPPER_FILENAME
+from .launchers import launch_options_managed
 
 
 class WrapperService(BaseService):
@@ -266,6 +267,7 @@ class WrapperService(BaseService):
             "wrapper_owned": self._wrapper_marker() if document["apps"] else False,
             "command_token_added": entry.get("command_token_added", False) if entry else False,
             "non_steam": entry.get("non_steam", False) if entry else False,
+            "launch_options_managed": launch_options_managed(),
         }
 
     def get(self, appid: str) -> Dict[str, Any]:
@@ -383,6 +385,7 @@ class WrapperService(BaseService):
                     "error": None,
                     "apps": apps,
                     "wrapper_path": self.WRAPPER_TOKEN,
+                    "launch_options_managed": launch_options_managed(),
                 }
         except Exception as error:
             return {

@@ -3,6 +3,11 @@
   "author": "Kurt Himebauch (xXJSONDeruloXx)",
   "flags": [],
   "api_version": 1,
+  "armada": {
+    "launch": {
+      "wrapper": "~/.lsfg"
+    }
+  },
   "publish": {
     "tags": ["installer", "vulkan", "lsfg", "framegen", "lossless", "scaling"],
     "description": "Enable lossless scaling frame generation on the Steam Deck using lsfg-vk compatibility layer.",
