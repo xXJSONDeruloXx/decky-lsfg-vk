@@ -16,6 +16,7 @@ from .base_service import BaseService
 class FlatpakService(BaseService):
     EXTENSION_ID = "org.freedesktop.Platform.VulkanLayer.lsfgvk"
     FLATHUB_REMOTE = "flathub"
+    FLATHUB_REPO_URL = "https://dl.flathub.org/repo/flathub.flatpakrepo"
     SUPPORTED_RUNTIMES = ("24.08", "25.08")
     DERIVED_RUNTIME_IDS = {"org.gnome.Platform", "org.kde.Platform"}
     RUNTIME_METADATA_SECTION = "Extension org.freedesktop.Platform.GL"
@@ -345,6 +346,22 @@ class FlatpakService(BaseService):
 
     get_flatpak_support_status = get_extension_status
 
+    def _ensure_user_flathub(self) -> None:
+        # Even --if-not-exists can reset the filter on an existing remote.
+        result = self._run_flatpak_command(
+            ["remotes", "--user", "--columns=name"], capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            raise OSError(result.stderr.strip() or "Could not list user Flatpak remotes")
+        if self.FLATHUB_REMOTE in result.stdout.splitlines():
+            return
+        result = self._run_flatpak_command(
+            ["remote-add", "--user", self.FLATHUB_REMOTE, self.FLATHUB_REPO_URL],
+            capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            raise OSError(result.stderr.strip() or "Could not add the Flathub remote")
+
     def install_extension(self, branch: str):
         try:
             branch = self._validate_runtime(branch)
@@ -357,6 +374,7 @@ class FlatpakService(BaseService):
                 system_installed = self._installed_extension_branches("system")
                 if branch in system_installed and branch not in user_installed:
                     return self._extension_result(branch, True, False, "is ready")
+                self._ensure_user_flathub()
                 if branch in user_installed and self._user_extension_origin(branch) != self.FLATHUB_REMOTE:
                     result = self._run_flatpak_command(
                         ["uninstall", "--user", "--noninteractive", self._extension_ref(branch)],
