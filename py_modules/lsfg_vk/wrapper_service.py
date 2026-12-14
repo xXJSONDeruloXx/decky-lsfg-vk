@@ -28,7 +28,6 @@ class WrapperService(BaseService):
     MANAGED_ENV_KEYS = (
         "ENABLE_GAMESCOPE_WSI",
         "DISABLE_GAMESCOPE_WSI",
-        "DXVK_HDR",
         "DISABLE_LSFGVK",
         "DISABLE_LSFG",
         "DISABLE_VKBASALT",

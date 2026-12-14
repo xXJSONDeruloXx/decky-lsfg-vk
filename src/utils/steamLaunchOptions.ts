@@ -13,7 +13,7 @@ export const LEGACY_WRAPPER_TOKENS = new Set([
 
 const LEGACY_ABSOLUTE_WRAPPER = /^\/(?:home|Users)\/[^/]+\/(?:lsfg|\.local\/bin\/(?:lsfg|lsfg-vk-experimental|mako-run|mako-launch))$/;
 const MANAGED_ENV_KEYS = new Set([
-  "ENABLE_GAMESCOPE_WSI", "DISABLE_GAMESCOPE_WSI", "DXVK_HDR", "SteamDeck",
+  "ENABLE_GAMESCOPE_WSI", "DISABLE_GAMESCOPE_WSI", "SteamDeck",
   "DISABLE_VKBASALT", "ENABLE_VKBASALT", "MESA_LOADER_DRIVER_OVERRIDE",
   "__GLX_VENDOR_LIBRARY_NAME", "GALLIUM_DRIVER", "DXVK_FRAME_RATE",
 ]);
@@ -251,6 +251,8 @@ export function cleanupPluginAssignments(options: string): string {
     if (i >= prefixEnd || !isAssignment(token)) return [token];
     const split = token.value.indexOf("=");
     const key = token.value.slice(0, split);
+    // The legacy HDR workaround only wrote DXVK_HDR=0.
+    if (token.value === "DXVK_HDR=0") return [];
     if (key === "DXVK_CONFIG") {
       const value = token.value.slice(split + 1).split(";").map((part) => part.trim())
         .filter((part) => part && !DXVK_FRAME_RATE_SEGMENT.test(part)).join("; ");
