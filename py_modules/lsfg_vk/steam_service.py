@@ -281,7 +281,7 @@ class SteamService(BaseService):
                         continue
                     try:
                         content = manifest.read_text(encoding="utf-8")
-                    except OSError:
+                    except (OSError, UnicodeDecodeError):
                         continue
                     appid = match.group(1)
                     if appid in self.GAME_SELECTOR_EXCLUDED_APPIDS:
