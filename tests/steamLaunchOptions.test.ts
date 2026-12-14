@@ -77,6 +77,7 @@ test("removes only managed assignments and preserves unrelated values", () => {
     ),
     'FOO="keep this" DXVK_CONFIG="dxgi.syncInterval = 0" %command%',
   );
+  assert.equal(cleanupPluginAssignments("DXVK_HDR=1 %command%"), "DXVK_HDR=1 %command%");
   assert.equal(cleanupPluginLaunchOptions(`DXVK_FRAME_RATE=30 ${wrapper} %command%`, wrapper), "%command%");
   assert.equal(
     cleanupPluginAssignments("PROTON_USE_WOW64=1 MANGOHUD=1 MANGOHUD_CONFIG=alpha %command%"),

@@ -81,6 +81,7 @@ class WrapperServiceTests(unittest.TestCase):
             env={
                 "DXVK_CONFIG": "dxgi.syncInterval = 0",
                 "DXVK_FRAME_RATE": "5",
+                "DXVK_HDR": "1",
                 "ENABLE_GAMESCOPE_WSI": "1",
                 "DISABLE_LSFGVK": "1",
                 "DISABLE_LSFG": "1",
@@ -105,6 +106,12 @@ class WrapperServiceTests(unittest.TestCase):
         self.assertNotIn("ENABLE_VKBASALT", values)
         self.assertNotIn("DISABLE_LSFGVK", values)
         self.assertNotIn("DISABLE_LSFG", values)
+
+    def test_preserves_inherited_hdr_when_workaround_is_off(self):
+        self.service.set("123", self._state(disableHdr=False))
+        inherited = self._run(123, "/usr/bin/env", env={"DXVK_HDR": "1"})
+        self.assertIn("DXVK_HDR=1", inherited.stdout.splitlines())
+        self.assertNotIn("DXVK_HDR=", self._run(123, "/usr/bin/env").stdout)
 
     def test_preserves_steamdeck_by_default_and_disables_when_requested(self):
         self.service.set("123", self._state())
