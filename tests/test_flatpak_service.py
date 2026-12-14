@@ -165,6 +165,12 @@ class FlatpakServiceTests(unittest.TestCase):
         self.assertEqual(env["XDG_RUNTIME_DIR"], f"/run/user/{user_id}")
         self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], f"unix:path=/run/user/{user_id}/bus")
 
+    def test_prepare_accepts_underscores_in_app_ids(self):
+        app_id = "com.moonlight_stream.Moonlight"
+        self.apps[app_id] = "Moonlight"
+        self.assertTrue(self.service.prepare_app(app_id)["success"])
+        self.assertIn(app_id, self.service._read_state()["prepared_apps"])
+
     def test_prepare_app_installs_runtime_and_persists_narrow_override(self):
         response = self.service.prepare_app("com.example.Game")
 
