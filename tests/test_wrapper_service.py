@@ -129,6 +129,14 @@ class WrapperServiceTests(unittest.TestCase):
         self.assertNotIn("shortcut_exe", content)
         self.assertNotIn("--filesystem", content)
 
+    def test_frame_cap_is_idempotent(self):
+        self.service.set("123", self._state(dxvkFrameRate=30))
+        for prefix in ("", "dxgi.syncInterval = 0"):
+            with self.subTest(prefix=prefix):
+                result = self._run(123, str(self.service.wrapper_path), "/usr/bin/env", env={"DXVK_CONFIG": prefix})
+                expected = f"{prefix}; " if prefix else ""
+                self.assertIn(f"DXVK_CONFIG={expected}dxvk.maxFrameRate = 30", result.stdout.splitlines())
+
     def test_appid_fallback_and_unmatched_passthrough(self):
         self.service.set("123", self._state(disableGamescopeWsi=False, disableHdr=False))
         self.service.set("456", self._state(disableSteamdeckMode=True))

@@ -177,16 +177,13 @@ class WrapperService(BaseService):
             ])
         frame_rate = state["dxvkFrameRate"]
         if frame_rate > 0:
+            cap = f"dxvk.maxFrameRate = {frame_rate}"
             lines.extend([
-                '    if [ -n "${DXVK_CONFIG+x}" ]; then',
-                '      if [ -n "${DXVK_CONFIG}" ]; then',
-                f'        DXVK_CONFIG="${{DXVK_CONFIG}}; dxvk.maxFrameRate = {frame_rate}"',
-                "      else",
-                f'        DXVK_CONFIG="dxvk.maxFrameRate = {frame_rate}"',
-                "      fi",
-                "    else",
-                f'      DXVK_CONFIG="dxvk.maxFrameRate = {frame_rate}"',
-                "    fi",
+                '    case "${DXVK_CONFIG-}" in',
+                f'      "{cap}"|*"; {cap}") ;;',
+                f'      "") DXVK_CONFIG="{cap}" ;;',
+                f'      *) DXVK_CONFIG="${{DXVK_CONFIG}}; {cap}" ;;',
+                "    esac",
                 "    export DXVK_CONFIG",
             ])
         return lines
