@@ -153,6 +153,10 @@ class FlatpakServiceTests(unittest.TestCase):
         self.assertEqual(runtime, self.runtime_ref)
         self.assertEqual(branch, "24.08")
 
+        self.runtime_ref = "org.freedesktop.Platform/x86_64/26.08"
+        _, branch = self.service._resolve_runtime("com.example.Game")
+        self.assertEqual(branch, "26.08")
+
         self.runtime_ref = "org.kde.Platform/x86_64/6.10"
         self.runtime_metadata = "[Extension org.freedesktop.Platform.GL]\nversions=25.08;25.08-extra;1.4\n"
         runtime, branch = self.service._resolve_runtime("com.example.Game")
