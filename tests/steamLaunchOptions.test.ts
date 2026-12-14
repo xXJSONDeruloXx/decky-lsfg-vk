@@ -55,6 +55,12 @@ test("normalizes blank, malformed, and argument-only launch fields", () => {
   });
 });
 
+test("preserves the command token when a command prefix remains", () => {
+  const options = 'FOO=bar other-launcher %command% --label="x y"';
+  const installed = installWrapperLaunchOption(options, wrapper);
+  assert.equal(removeWrapperLaunchOption(installed.options, wrapper, true), options);
+});
+
 test("preserves assignments quoting suffixes and released wrapper cleanup", () => {
   const options = 'FOO="hello world" VK_INSTANCE_LAYERS="one:two" gamemoderun %command% --flag "two words"';
   assert.equal(

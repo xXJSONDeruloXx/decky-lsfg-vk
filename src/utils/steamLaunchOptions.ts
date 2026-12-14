@@ -232,7 +232,7 @@ export function removeWrapperLaunchOption(
   normalizeCommandTokens(tokens);
   if (removeMatchingWrappers(tokens, (value) => isWrapperToken(value, wrapperPath)) && commandTokenAdded) {
     const command = commandIndex(tokens);
-    if (command >= 0) tokens.splice(command, 1);
+    if (command >= 0 && tokens.slice(0, command).every(isAssignment)) tokens.splice(command, 1);
   }
   return serialize(tokens);
 }
