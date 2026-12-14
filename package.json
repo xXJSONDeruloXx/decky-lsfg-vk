@@ -52,6 +52,11 @@
       "name": "lsfg-vk-2.0.0.tar.xz",
       "url": "https://builds.lsfg-vk.dev/lsfg-vk-2.0.0.tar.xz",
       "sha256hash": "08bdbdf373a111022df87dac7aa87e3b564bb841f961552e3ca85fea12b5aa74"
+    },
+    {
+      "name": "lsfg-vk-2.0.0-aarch64.tar.xz",
+      "url": "https://github.com/virtudude/decky-lsfg-vk/releases/download/lsfg-vk-2.0.0-aarch64/lsfg-vk-2.0.0-aarch64.tar.xz",
+      "sha256hash": "97b28989e8eb4f679718f8c366a8e132d1ab551565731ba00ffbf826fd66c1ee"
     }
   ],
   "pnpm": {

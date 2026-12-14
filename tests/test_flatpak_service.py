@@ -22,6 +22,8 @@ class FlatpakServiceTests(unittest.TestCase):
         self.home = Path(self.tempdir.name) / "home" / "deck"
         self.home.mkdir(parents=True)
         self.service = FlatpakService()
+        self.service.arch = "x86_64"
+        self.extension_arch = "x86_64"
         self.service.user_home = self.home
         self.service.config_dir = self.home / ".config/lsfg-vk"
         self.service.config_file_path = self.service.config_dir / "conf.toml"
@@ -44,9 +46,8 @@ class FlatpakServiceTests(unittest.TestCase):
     def _result(stdout="", returncode=0, stderr=""):
         return types.SimpleNamespace(stdout=stdout, returncode=returncode, stderr=stderr)
 
-    @staticmethod
-    def _extension_line(branch):
-        return f"org.freedesktop.Platform.VulkanLayer.lsfgvk\tx86_64\t{branch}\n"
+    def _extension_line(self, branch):
+        return f"org.freedesktop.Platform.VulkanLayer.lsfgvk\t{self.extension_arch}\t{branch}\n"
 
     @staticmethod
     def _parse_override(content):
@@ -179,7 +180,7 @@ class FlatpakServiceTests(unittest.TestCase):
                 "--noninteractive",
                 "--or-update",
                 "flathub",
-                "org.freedesktop.Platform.VulkanLayer.lsfgvk//24.08",
+                "org.freedesktop.Platform.VulkanLayer.lsfgvk/x86_64/24.08",
             ]],
         )
         status = self.service._app_override_status("com.example.Game")
@@ -223,6 +224,26 @@ class FlatpakServiceTests(unittest.TestCase):
             commands,
         )
         self.assertEqual(self.user_branches, {"24.08"})
+
+    def test_aarch64_host_uses_the_aarch64_extension(self):
+        self.service.arch = "aarch64"
+        self.extension_arch = "aarch64"
+        self.user_branches = {"24.08"}
+        self.user_extension_origin = "lsfgvk-origin"
+
+        response = self.service.install_extension("24.08")
+
+        self.assertTrue(response["success"])
+        commands = [call.args[0] for call in self.service._run_flatpak_command.call_args_list]
+        ref = "org.freedesktop.Platform.VulkanLayer.lsfgvk/aarch64/24.08"
+        self.assertIn(["uninstall", "--user", "--noninteractive", ref], commands)
+        self.assertIn(["install", "--user", "--noninteractive", "--or-update", "flathub", ref], commands)
+
+    def test_extension_for_another_arch_is_not_installed(self):
+        self.service.arch = "aarch64"
+        self.system_branches = {"24.08"}
+
+        self.assertEqual(self.service._installed_extension_branches(), set())
 
     def test_preinstalled_runtime_is_not_owned(self):
         self.system_branches = {"24.08"}

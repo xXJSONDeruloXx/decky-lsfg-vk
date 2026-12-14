@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Dict, Optional, Set
 
 from .base_service import BaseService
+from .installation import host_is_aarch64
 
 
 class FlatpakService(BaseService):
@@ -28,6 +29,7 @@ class FlatpakService(BaseService):
     def __init__(self, logger=None):
         super().__init__(logger)
         self.flatpak_command: Optional[str] = None
+        self.arch = "aarch64" if host_is_aarch64() else "x86_64"
         self._verified_branches: Set[str] = set()
         self._lock = threading.RLock()
 
@@ -110,9 +112,8 @@ class FlatpakService(BaseService):
                     return branch
         raise ValueError("Could not determine a supported Freedesktop base runtime from Flatpak metadata")
 
-    @classmethod
-    def _extension_ref(cls, branch: str) -> str:
-        return f"{cls.EXTENSION_ID}/x86_64/{cls._validate_runtime(branch)}"
+    def _extension_ref(self, branch: str) -> str:
+        return f"{self.EXTENSION_ID}/{self.arch}/{self._validate_runtime(branch)}"
 
     def _installed_extension_branches(self, scope: Optional[str] = None) -> Set[str]:
         scopes = ("user", "system") if scope is None else (scope,)
@@ -126,7 +127,7 @@ class FlatpakService(BaseService):
             )
             for line in result.stdout.splitlines():
                 fields = line.split("\t") if "\t" in line else line.split()
-                if len(fields) >= 3 and fields[0] == self.EXTENSION_ID and fields[1] == "x86_64":
+                if len(fields) >= 3 and fields[0] == self.EXTENSION_ID and fields[1] == self.arch:
                     installed.add(fields[2])
         return installed
 
@@ -372,7 +373,7 @@ class FlatpakService(BaseService):
                         "--noninteractive",
                         "--or-update",
                         self.FLATHUB_REMOTE,
-                        f"{self.EXTENSION_ID}//{branch}",
+                        self._extension_ref(branch),
                     ],
                     capture_output=True,
                     text=True,
