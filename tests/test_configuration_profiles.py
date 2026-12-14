@@ -98,6 +98,13 @@ preserve_swapchain_image_count = false
         self.assertEqual(result["error"], "unsupported lsfg-vk configuration version")
         self.assertEqual(self.service.config_file_path.read_text(encoding="utf-8"), original)
 
+    def test_game_title_with_emoji_survives_round_trip(self):
+        title = "Tavern Keeper 🍻"
+        result = self.service.update_game_config("436780", title, {"multiplier": 2})
+
+        self.assertTrue(result["success"])
+        self.assertEqual(self.service._get_profile_data()["profiles"][title]["active_in"], ["436780"])
+
     def test_game_reset_all_preserves_flatpak_profiles(self):
         self.service.update_game_config("123", "Steam Game", {"multiplier": 2})
         self.service.update_flatpak_config("org.example.Game", {"multiplier": 3})

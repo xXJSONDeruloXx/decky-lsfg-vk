@@ -34,7 +34,8 @@ def _toml_value(value: Any) -> str:
     if isinstance(value, bool):
         return str(value).lower()
     if isinstance(value, str):
-        return json.dumps(value)
+        # TOML rejects JSON surrogate pairs and requires DEL to be escaped.
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
     if isinstance(value, list):
         return "[ " + ", ".join(_toml_value(item) for item in value) + " ]"
     return str(value)
