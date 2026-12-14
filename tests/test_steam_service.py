@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -12,6 +13,22 @@ sys.modules.setdefault(
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "py_modules"))
 
 from lsfg_vk.steam_service import SteamService
+
+
+class SteamLibraryTests(unittest.TestCase):
+    def test_invalid_manifest_does_not_hide_other_games(self):
+        with tempfile.TemporaryDirectory() as home:
+            service = SteamService()
+            service.user_home = Path(home)
+            apps = service.user_home / ".local/share/Steam/steamapps"
+            apps.mkdir(parents=True)
+            (apps / "appmanifest_123.acf").write_bytes(b"\xff")
+            (apps / "appmanifest_456.acf").write_text('"AppState" { "name" "Game" }', encoding="utf-8")
+
+            result = service.get_installed_games()
+
+            self.assertTrue(result["success"])
+            self.assertEqual([game["appid"] for game in result["games"]], ["456"])
 
 
 class SteamShortcutTests(unittest.TestCase):
