@@ -7,6 +7,7 @@ from .configuration import ConfigurationService
 from .flatpak_profile_service import FlatpakProfileService
 from .flatpak_service import FlatpakService
 from .installation import InstallationService
+from .launchers import launch_options_managed
 from .runtime_service import RuntimeService
 from .steam_service import SteamService
 from .wrapper_service import WrapperService
@@ -47,7 +48,8 @@ class Plugin:
         return None
 
     async def uninstall_lsfg_vk(self):
-        error = self._cleanup_runtime_state()
+        # A managed launcher can leave direct ~/.lsfg references from older installs.
+        error = self._cleanup_runtime_state(preserve_wrapper=launch_options_managed())
         if error:
             return {
                 "success": False,

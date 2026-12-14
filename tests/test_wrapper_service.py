@@ -4,7 +4,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 sys.modules.setdefault(
@@ -13,6 +13,7 @@ sys.modules.setdefault(
 )
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "py_modules"))
 
+from lsfg_vk.launchers import launch_options_managed
 from lsfg_vk.wrapper_service import WrapperService
 
 
@@ -47,6 +48,17 @@ class WrapperServiceTests(unittest.TestCase):
             text=True,
             check=True,
         )
+
+    def test_launch_options_follow_wrapper_capability(self):
+        features = self.home / "plugin-features"
+        cases = [(None, False), (b"control.other", False), (b"control.other\nlaunch.wrapper\n", True), (b"\xff", False)]
+        with patch("lsfg_vk.wrapper_service.launch_options_managed", lambda: launch_options_managed(features)):
+            for content, managed in cases:
+                with self.subTest(content=content):
+                    if content is not None:
+                        features.write_bytes(content)
+                    self.assertEqual(self.service.get("123")["launch_options_managed"], managed)
+                    self.assertEqual(self.service.list_apps()["launch_options_managed"], managed)
 
     def test_writes_owned_dispatcher_and_validates_shell(self):
         response = self.service.set("123", self._state(dxvkFrameRate=60, enableZink=True))
@@ -127,6 +139,14 @@ class WrapperServiceTests(unittest.TestCase):
         self.assertNotIn("flatpakAppId", content)
         self.assertNotIn("shortcut_exe", content)
         self.assertNotIn("--filesystem", content)
+
+    def test_frame_cap_is_idempotent(self):
+        self.service.set("123", self._state(dxvkFrameRate=30))
+        for prefix in ("", "dxgi.syncInterval = 0"):
+            with self.subTest(prefix=prefix):
+                result = self._run(123, str(self.service.wrapper_path), "/usr/bin/env", env={"DXVK_CONFIG": prefix})
+                expected = f"{prefix}; " if prefix else ""
+                self.assertIn(f"DXVK_CONFIG={expected}dxvk.maxFrameRate = 30", result.stdout.splitlines())
 
     def test_appid_fallback_and_unmatched_passthrough(self):
         self.service.set("123", self._state(disableGamescopeWsi=False, disableHdr=False))

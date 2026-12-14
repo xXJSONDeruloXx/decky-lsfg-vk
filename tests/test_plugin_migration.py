@@ -2,7 +2,7 @@ import asyncio
 import sys
 import types
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 class PluginMigrationTests(unittest.TestCase):
@@ -53,6 +53,23 @@ class PluginMigrationTests(unittest.TestCase):
             decky.migrate_runtime.assert_called_once()
             plugin.installation_service.install.assert_not_called()
             plugin.flatpak_service.prepare_app.assert_not_called()
+        finally:
+            self._restore(previous_decky, previous_tomllib, previous_plugin)
+
+    def test_in_plugin_uninstall_preserves_wrapper_only_for_managed_launchers(self):
+        Plugin, _decky, previous_decky, previous_tomllib, previous_plugin = self._load_plugin()
+        try:
+            for managed in (True, False):
+                with self.subTest(managed=managed), patch("lsfg_vk.plugin.launch_options_managed", return_value=managed):
+                    plugin = Plugin.__new__(Plugin)
+                    plugin.installation_service = Mock()
+                    plugin.flatpak_service = Mock()
+                    plugin.configuration_service = Mock()
+                    plugin.wrapper_service = Mock()
+                    asyncio.run(plugin.uninstall_lsfg_vk())
+                    self.assertEqual(plugin.wrapper_service.neutralize.call_count, int(managed))
+                    self.assertEqual(plugin.wrapper_service.purge.call_count, int(not managed))
+                    plugin.installation_service.uninstall.assert_called_once_with()
         finally:
             self._restore(previous_decky, previous_tomllib, previous_plugin)
 

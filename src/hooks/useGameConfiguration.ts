@@ -162,6 +162,7 @@ export function useGameConfiguration() {
         target.nonSteam,
         wrapperPath,
         commandTokenAdded,
+        existing.launch_options_managed === true,
       );
       stateWriteAttempted = true;
       const saved = await setWorkaroundState(
@@ -207,7 +208,7 @@ export function useGameConfiguration() {
       const existing = await getWorkaroundState(target.appid);
       if (!existing.success) throw new Error(existing.error || "Could not read workaround state");
       const wrapperPath = existing.wrapper_path || getDefaultWrapperPath();
-      if (installed) {
+      if (installed && !existing.launch_options_managed) {
         await removeWrapperIntegration(
           appId,
           target.nonSteam,
@@ -244,12 +245,14 @@ export function useGameConfiguration() {
       const wrapperPath = result.wrapper_path || getDefaultWrapperPath();
 
       for (const entry of result.apps || []) {
-        await removeWrapperIntegration(
-          Number(entry.appid),
-          entry.non_steam,
-          wrapperPath,
-          entry.command_token_added,
-        );
+        if (!result.launch_options_managed) {
+          await removeWrapperIntegration(
+            Number(entry.appid),
+            entry.non_steam,
+            wrapperPath,
+            entry.command_token_added,
+          );
+        }
         const removed = await removeWorkaroundState(entry.appid);
         if (!removed.success) throw new Error(removed.error || "Could not remove workaround state");
         cleaned.add(entry.appid);

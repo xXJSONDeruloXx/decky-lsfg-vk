@@ -27,7 +27,7 @@ export interface SteamLaunchOptionsSnapshot {
   details: SteamAppDetails;
 }
 export interface WrapperIntegrationResult {
-  snapshot: SteamLaunchOptionsSnapshot;
+  snapshot: SteamLaunchOptionsSnapshot | null;
   commandTokenAdded: boolean;
   changed: boolean;
 }
@@ -363,8 +363,10 @@ export function installWrapperIntegration(
   nonSteam: boolean,
   wrapperPath: string,
   commandTokenAdded = false,
+  launchOptionsManaged = false,
 ): Promise<WrapperIntegrationResult> {
   return queued(appId, nonSteam, async () => {
+    if (launchOptionsManaged) return { snapshot: null, commandTokenAdded, changed: false };
     const current = await readSteamLaunchOptions(appId, nonSteam);
     const cleaned = cleanupPluginAssignments(cleanupLegacyLaunchOptions(current.options));
     const alreadyInstalled = hasWrapperLaunchIntegration(current.options, wrapperPath);
