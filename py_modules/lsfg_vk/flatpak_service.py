@@ -22,7 +22,7 @@ class FlatpakService(BaseService):
     OWNERSHIP_FILENAME = "flatpak_state.json"
     OWNERSHIP_VERSION = 2
     APP_ID_PATTERN = re.compile(
-        r"^[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9][A-Za-z0-9-]*)+$"
+        r"^[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*)+$"
     )
 
     def __init__(self, logger=None):
