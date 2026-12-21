@@ -1,8 +1,10 @@
+import asyncio
 import os
 from typing import Any, Dict
 
 import decky
 
+from . import capabilities
 from .configuration import ConfigurationService
 from .flatpak_profile_service import FlatpakProfileService
 from .flatpak_service import FlatpakService
@@ -63,7 +65,13 @@ class Plugin:
         return self.configuration_service.get_game_configs()
 
     async def update_global_config(self, config: Dict[str, Any]):
-        return self.configuration_service.update_global_config(config)
+        result = self.configuration_service.update_global_config(config)
+        if result.get("success"):
+            try:
+                self.flatpak_service.repoint_prepared_apps()
+            except Exception as error:
+                decky.logger.error(f"Could not update Flatpak overrides: {error}")
+        return result
 
     async def get_installed_games(self):
         return self.steam_service.get_installed_games()
@@ -82,6 +90,17 @@ class Plugin:
 
     async def get_workaround_state(self, appid: str):
         return self.wrapper_service.get(appid)
+
+    async def get_capabilities(self):
+        try:
+            return {
+                "success": True,
+                "error": None,
+                **capabilities.describe(),
+                "default_workaround_state": self.wrapper_service.default_state(),
+            }
+        except Exception as error:
+            return {"success": False, "error": str(error)}
 
     async def get_workaround_apps(self):
         return self.wrapper_service.list_apps()
@@ -122,12 +141,31 @@ class Plugin:
                 "error": f"Error reading config file: {error}",
             }
 
+    @staticmethod
+    def _read_tail(path, limit: int = 65536) -> str:
+        with path.open("rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, size - limit))
+            data = handle.read()
+        text = data.decode("utf-8", errors="replace")
+        return text if size <= limit else "...\n" + text.split("\n", 1)[-1]
+
     async def get_debug_file_contents(self):
         files = (
             ("config", "LSFG-VK configuration", self.configuration_service.config_file_path),
             ("workarounds", "Per-app workarounds", self.wrapper_service.sidecar_path),
             ("wrapper", "Generated launch wrapper", self.wrapper_service.wrapper_path),
             ("flatpak", "Flatpak ownership state", self.flatpak_service.ownership_path),
+            ("debug_log", "lsfg-vk debug log", self.configuration_service.debug_log_path),
+        )
+        try:
+            prepared = list(self.flatpak_service._read_state()["prepared_apps"])
+        except Exception:
+            prepared = []
+        files += tuple(
+            (f"debug_log_{app_id}", f"lsfg-vk debug log ({app_id})", self.flatpak_service.app_log_path(app_id))
+            for app_id in prepared
+            if self.flatpak_service.app_log_path(app_id).is_file()
         )
         contents = []
         for file_id, label, path in files:
@@ -148,7 +186,7 @@ class Plugin:
                     item["error"] = "Path is not a regular file"
                 else:
                     item["exists"] = True
-                    item["content"] = path.read_text(encoding="utf-8")
+                    item["content"] = self._read_tail(path) if file_id.startswith("debug_log") else path.read_text(encoding="utf-8")
             except Exception as error:
                 item["error"] = f"Error reading file: {error}"
             contents.append(item)
@@ -187,7 +225,25 @@ class Plugin:
         repair = self.wrapper_service.repair()
         if not repair.get("success"):
             decky.logger.error(f"Could not repair lsfg workaround wrapper: {repair.get('error')}")
+        upgrade = self.installation_service.upgrade_if_needed()
+        if upgrade is not None and not upgrade.get("success"):
+            decky.logger.error(f"Could not upgrade lsfg-vk: {upgrade.get('error')}")
+        try:
+            moved = self.flatpak_service.repoint_prepared_apps()
+            if moved:
+                decky.logger.info(f"Updated Flatpak overrides: {', '.join(moved)}")
+        except Exception as error:
+            decky.logger.error(f"Could not update Flatpak config paths: {error}")
+        asyncio.get_running_loop().run_in_executor(None, self._ensure_flatpak_gamescope)
         decky.logger.info("decky-lsfg-vk plugin loaded")
+
+    def _ensure_flatpak_gamescope(self):
+        try:
+            branches = self.flatpak_service.ensure_gamescope_for_prepared_apps()
+            if branches:
+                decky.logger.info(f"gamescope Flatpak extension ready for {', '.join(branches)}")
+        except Exception as error:
+            decky.logger.error(f"Could not set up the gamescope Flatpak extension: {error}")
 
     async def _unload(self):
         decky.logger.info("decky-lsfg-vk plugin unloaded")

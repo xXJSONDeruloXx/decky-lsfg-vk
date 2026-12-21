@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import threading
+import tomllib
 from pathlib import Path
 from typing import Dict, Optional, Set
 
@@ -16,6 +17,9 @@ from .installation import host_is_aarch64
 
 class FlatpakService(BaseService):
     EXTENSION_ID = "org.freedesktop.Platform.VulkanLayer.lsfgvk"
+    GAMESCOPE_EXTENSION_ID = "org.freedesktop.Platform.VulkanLayer.gamescope"
+    GAMESCOPE_SOCKET = "xdg-run/gamescope-0"
+    V21_LAYER_MARKER = b"transfer_function"
     FLATHUB_REMOTE = "flathub"
     FLATHUB_REPO_URL = "https://dl.flathub.org/repo/flathub.flatpakrepo"
     SUPPORTED_RUNTIMES = ("24.08", "25.08", "26.08")
@@ -32,6 +36,8 @@ class FlatpakService(BaseService):
         self.flatpak_command: Optional[str] = None
         self.arch = "aarch64" if host_is_aarch64() else "x86_64"
         self._verified_branches: Set[str] = set()
+        self._gamescope_branches: Set[str] = set()
+        self._v21_layers: Dict[str, bool] = {}
         self._lock = threading.RLock()
 
     @property
@@ -113,10 +119,11 @@ class FlatpakService(BaseService):
                     return branch
         raise ValueError("Could not determine a supported Freedesktop base runtime from Flatpak metadata")
 
-    def _extension_ref(self, branch: str) -> str:
-        return f"{self.EXTENSION_ID}/{self.arch}/{self._validate_runtime(branch)}"
+    def _extension_ref(self, branch: str, extension_id: Optional[str] = None) -> str:
+        return f"{extension_id or self.EXTENSION_ID}/{self.arch}/{self._validate_runtime(branch)}"
 
-    def _installed_extension_branches(self, scope: Optional[str] = None) -> Set[str]:
+    def _installed_extension_branches(self, scope: Optional[str] = None, extension_id: Optional[str] = None) -> Set[str]:
+        extension_id = extension_id or self.EXTENSION_ID
         scopes = ("user", "system") if scope is None else (scope,)
         installed = set()
         for item in scopes:
@@ -128,9 +135,105 @@ class FlatpakService(BaseService):
             )
             for line in result.stdout.splitlines():
                 fields = line.split("\t") if "\t" in line else line.split()
-                if len(fields) >= 3 and fields[0] == self.EXTENSION_ID and fields[1] == self.arch:
+                if len(fields) >= 3 and fields[0] == extension_id and fields[1] == self.arch:
                     installed.add(fields[2])
         return installed
+
+    def _extension_location(self, branch: str) -> Optional[Path]:
+        for scope in ("user", "system"):
+            result = self._run_flatpak_command(
+                ["info", f"--{scope}", "--show-location", self._extension_ref(branch)],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return Path(result.stdout.strip())
+        return None
+
+    def extension_supports_v21(self, branch: str) -> bool:
+        location = self._extension_location(branch)
+        if location is None:
+            return False
+        key = str(location)
+        if key not in self._v21_layers:
+            try:
+                layer = (location / "files/lib/liblsfg-vk-layer.so").read_bytes()
+                self._v21_layers[key] = self.V21_LAYER_MARKER in layer
+            except OSError:
+                return False
+        return self._v21_layers[key]
+
+    def _debug_log_enabled(self) -> bool:
+        try:
+            config = tomllib.loads(self.config_file_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        return config.get("global", {}).get("log_level") == "debug"
+
+    def app_log_path(self, app_id: str) -> Path:
+        return self.user_home / ".var/app" / self._validate_app_id(app_id) / "lsfg-vk.log"
+
+    def _log_environment(self, app_id: str) -> Dict[str, str]:
+        enabled = self._debug_log_enabled()
+        return {
+            "LSFGVK_LOG_FILE": str(self.app_log_path(app_id)) if enabled else "",
+            "LSFGVK_LOG_LEVEL": "debug" if enabled else "",
+        }
+
+    def config_path_for_branch(self, branch: str) -> Path:
+        return self.config_file_path if self.extension_supports_v21(branch) else self.flatpak_config_file_path
+
+    def gamescope_extension_branches(self) -> Set[str]:
+        return self._installed_extension_branches(extension_id=self.GAMESCOPE_EXTENSION_ID)
+
+    def ensure_gamescope_extension(self, branch: str) -> bool:
+        branch = self._validate_runtime(branch)
+        with self._lock:
+            if branch in self._gamescope_branches:
+                return True
+            if branch not in self.gamescope_extension_branches():
+                try:
+                    self._ensure_user_flathub()
+                    result = self._run_flatpak_command(
+                        [
+                            "install",
+                            "--user",
+                            "--noninteractive",
+                            "--or-update",
+                            self.FLATHUB_REMOTE,
+                            self._extension_ref(branch, self.GAMESCOPE_EXTENSION_ID),
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if result.returncode != 0 or branch not in self.gamescope_extension_branches():
+                        raise OSError(result.stderr.strip() or "the extension was not visible after installing")
+                except Exception as error:
+                    self.log.warning(f"Could not install the gamescope Flatpak extension for {branch}: {error}")
+                    return False
+                state = self._read_state()
+                state["gamescope_owned_branches"] = sorted({*state.get("gamescope_owned_branches", []), branch})
+                self._write_state(state)
+            self._gamescope_branches.add(branch)
+            return True
+
+    def _remove_gamescope_extension(self, branch: str) -> None:
+        state = self._read_state()
+        owned = set(state.get("gamescope_owned_branches", []))
+        if branch not in owned:
+            return
+        if branch in self._installed_extension_branches("user", self.GAMESCOPE_EXTENSION_ID):
+            result = self._run_flatpak_command(
+                ["uninstall", "--user", "--noninteractive", self._extension_ref(branch, self.GAMESCOPE_EXTENSION_ID)],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode != 0:
+                raise OSError(result.stderr.strip() or "Could not uninstall the gamescope Flatpak extension")
+        owned.discard(branch)
+        state["gamescope_owned_branches"] = sorted(owned)
+        self._write_state(state)
+        self._gamescope_branches.discard(branch)
 
     def _user_extension_origin(self, branch: str) -> str:
         result = self._run_flatpak_command(
@@ -162,7 +265,10 @@ class FlatpakService(BaseService):
         apps = data.get("prepared_apps")
         if not isinstance(branches, list) or not isinstance(apps, dict):
             raise RuntimeError("Invalid Flatpak ownership metadata")
-        for branch in branches:
+        gamescope_branches = data.get("gamescope_owned_branches", [])
+        if not isinstance(gamescope_branches, list):
+            raise RuntimeError("Invalid Flatpak ownership metadata")
+        for branch in [*branches, *gamescope_branches]:
             self._validate_runtime(branch)
         for app_id, entry in apps.items():
             self._validate_app_id(app_id)
@@ -173,7 +279,7 @@ class FlatpakService(BaseService):
     def _write_state(self, state: Dict[str, object]) -> None:
         branches = state.get("plugin_owned_branches", [])
         apps = state.get("prepared_apps", {})
-        if not branches and not apps:
+        if not branches and not apps and not state.get("gamescope_owned_branches"):
             self.ownership_path.unlink(missing_ok=True)
             return
         self._write_file(
@@ -311,8 +417,9 @@ class FlatpakService(BaseService):
                 environment[key] = value
         config_ready = self._filesystem_present(filesystems, self.config_dir)
         dll_ready = self._filesystem_present(filesystems, self._dll_directory())
+        config_path = environment.get("LSFGVK_CONFIG")
         env_ready = (
-            environment.get("LSFGVK_CONFIG") == str(self.config_file_path)
+            config_path in (str(self.config_file_path), str(self.flatpak_config_file_path))
             and environment.get("LSFGVK_FLATPAK") == "1"
             and "DISABLE_LSFGVK" in unset_environment
             and "DISABLE_LSFG" in unset_environment
@@ -321,6 +428,13 @@ class FlatpakService(BaseService):
             "filesystem_ready": config_ready and dll_ready,
             "environment_ready": env_ready,
             "prepared": config_ready and dll_ready and env_ready,
+            "config_path": config_path,
+            "log_environment": {
+                key: environment.get(key, "") for key in ("LSFGVK_LOG_FILE", "LSFGVK_LOG_LEVEL")
+            },
+            "gamescope_socket": self.GAMESCOPE_SOCKET in (
+                entry.split(":", 1)[0] for entry in filesystems.split(";")
+            ),
         }
 
     def get_extension_status(self):
@@ -447,6 +561,8 @@ class FlatpakService(BaseService):
                 owned.remove(branch)
                 state["plugin_owned_branches"] = sorted(owned)
                 self._write_state(state)
+                self._verified_branches.discard(branch)
+                self._remove_gamescope_extension(branch)
                 installed = branch in self._installed_extension_branches()
                 return self._extension_result(branch, installed, removed, "uninstalled")
         except Exception as error:
@@ -464,7 +580,12 @@ class FlatpakService(BaseService):
         try:
             if not self.check_flatpak_available():
                 raise FileNotFoundError("Flatpak is not available on this system")
+            try:
+                self.repoint_prepared_apps()
+            except Exception as error:
+                self.log.warning(f"Could not update Flatpak overrides: {error}")
             installed_extensions = self._installed_extension_branches()
+            gamescope_extensions = self.gamescope_extension_branches()
             state = self._read_state()
             owned_apps = state["prepared_apps"]
             result = self._run_flatpak_command(
@@ -487,6 +608,8 @@ class FlatpakService(BaseService):
                     "runtime": None,
                     "runtime_branch": None,
                     "runtime_ready": False,
+                    "layer_v21": False,
+                    "hdr_ready": False,
                     "prepared": False,
                     "owned": app_id in owned_apps,
                     "error": None,
@@ -494,10 +617,13 @@ class FlatpakService(BaseService):
                 try:
                     runtime, branch = self._resolve_runtime(app_id)
                     status = self._app_override_status(app_id)
+                    layer_v21 = branch in installed_extensions and self.extension_supports_v21(branch)
                     item.update({
                         "runtime": runtime,
                         "runtime_branch": branch,
                         "runtime_ready": branch in installed_extensions,
+                        "layer_v21": layer_v21,
+                        "hdr_ready": layer_v21 and branch in gamescope_extensions and status["gamescope_socket"],
                         "prepared": status["prepared"],
                     })
                 except Exception as error:
@@ -516,6 +642,7 @@ class FlatpakService(BaseService):
                 extension = self.ensure_extension(branch)
                 if not extension.get("success") or not extension.get("installed"):
                     raise RuntimeError(extension.get("error") or f"Could not install Flatpak runtime {branch}")
+                self.ensure_gamescope_extension(branch)
                 state = self._read_state()
                 apps = state["prepared_apps"]
                 if app_id not in apps:
@@ -527,7 +654,9 @@ class FlatpakService(BaseService):
                         "--user",
                         f"--filesystem={self.config_dir}:ro",
                         f"--filesystem={self._dll_directory()}:ro",
-                        f"--env=LSFGVK_CONFIG={self.config_file_path}",
+                        f"--filesystem={self.GAMESCOPE_SOCKET}",
+                        f"--env=LSFGVK_CONFIG={self.config_path_for_branch(branch)}",
+                        *(f"--env={key}={value}" for key, value in self._log_environment(app_id).items() if value),
                         "--env=LSFGVK_FLATPAK=1",
                         "--unset-env=DISABLE_LSFGVK",
                         "--unset-env=DISABLE_LSFG",
@@ -552,6 +681,50 @@ class FlatpakService(BaseService):
                 )
         except Exception as error:
             return self._error_response(dict, str(error), app_id=app_id, prepared=False, owned=False)
+
+    def repoint_prepared_apps(self) -> list[str]:
+        if self.flatpak_command is None and not self.check_flatpak_available():
+            return []
+        moved = []
+        with self._lock:
+            for app_id in list(self._read_state()["prepared_apps"]):
+                try:
+                    _, branch = self._resolve_runtime(app_id)
+                except Exception as error:
+                    self.log.warning(f"Skipping Flatpak override update for {app_id}: {error}")
+                    continue
+                status = self._app_override_status(app_id)
+                args = []
+                config_path = str(self.config_path_for_branch(branch))
+                if status["config_path"] != config_path:
+                    args.append(f"--env=LSFGVK_CONFIG={config_path}")
+                if not status["gamescope_socket"]:
+                    args.append(f"--filesystem={self.GAMESCOPE_SOCKET}")
+                log_environment = self._log_environment(app_id)
+                if status["log_environment"] != log_environment:
+                    args.extend(f"--env={key}={value}" for key, value in log_environment.items())
+                if not args:
+                    continue
+                update = self._run_flatpak_command(
+                    ["override", "--user", *args, app_id],
+                    capture_output=True,
+                    text=True,
+                )
+                if update.returncode != 0:
+                    raise OSError(update.stderr.strip() or f"Could not update Flatpak override for {app_id}")
+                moved.append(app_id)
+        return moved
+
+    def ensure_gamescope_for_prepared_apps(self) -> list[str]:
+        if self.flatpak_command is None and not self.check_flatpak_available():
+            return []
+        branches = set()
+        for app_id in list(self._read_state()["prepared_apps"]):
+            try:
+                branches.add(self._resolve_runtime(app_id)[1])
+            except Exception:
+                continue
+        return sorted(branch for branch in branches if self.ensure_gamescope_extension(branch))
 
     def remove_app_override(self, app_id: str):
         try:
@@ -607,6 +780,11 @@ class FlatpakService(BaseService):
                         removed_branches.append(branch)
                     else:
                         failures.append(f"{branch}: {result.get('error')}")
+                for branch in sorted(self._read_state().get("gamescope_owned_branches", [])):
+                    try:
+                        self._remove_gamescope_extension(branch)
+                    except Exception as error:
+                        failures.append(f"gamescope {branch}: {error}")
                 if failures:
                     return self._error_response(
                         dict,

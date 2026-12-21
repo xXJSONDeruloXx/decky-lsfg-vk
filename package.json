@@ -49,9 +49,9 @@
   "remote_binary_bundling" : true,
   "remote_binary": [
     {
-      "name": "lsfg-vk-2.0.0.tar.xz",
-      "url": "https://builds.lsfg-vk.dev/lsfg-vk-2.0.0.tar.xz",
-      "sha256hash": "08bdbdf373a111022df87dac7aa87e3b564bb841f961552e3ca85fea12b5aa74"
+      "name": "lsfg-vk-2.1.0.tar.xz",
+      "url": "https://builds.lsfg-vk.dev/lsfg-vk-2.1.0.tar.xz",
+      "sha256hash": "b406baedd07fe75ef63afea49bf884346a0c85cde3ccd87fedc5da5a91f19cba"
     },
     {
       "name": "lsfg-vk-2.0.0-aarch64.tar.xz",
