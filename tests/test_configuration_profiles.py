@@ -68,7 +68,7 @@ preserve_swapchain_image_count = false
 
         self.assertTrue(result["success"])
         self.assertEqual(result["games"], [])
-        self.assertEqual(result["global_config"], {"dll": "", "no_fp16": False})
+        self.assertEqual(result["global_config"], {"dll": "", "no_fp16": False, "debug_log": False})
         self.assertTrue(self.service.config_file_path.read_text(encoding="utf-8").startswith("version = 2\n"))
         self.assertEqual(self.service._get_profile_data(), self.service._default_data())
         self.assertEqual(state_path.read_text(encoding="utf-8"), '{"prepared_apps": {}}\n')

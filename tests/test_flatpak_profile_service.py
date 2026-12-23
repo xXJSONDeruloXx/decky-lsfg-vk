@@ -165,7 +165,10 @@ class FlatpakProfileServiceTests(unittest.TestCase):
         )
 
         self.assertTrue(result["success"])
-        self.assertIn("--env=DXVK_CONFIG=dxvk.maxFrameRate = 30", command)
+        self.assertIn(
+            "--env=DXVK_CONFIG=dxgi.maxFrameRate = 30; d3d9.maxFrameRate = 30; dxvk.maxFrameRate = 30",
+            command,
+        )
         self.assertNotIn("dxgi.syncInterval", " ".join(command))
         self.assertNotIn("--env=DXVK_HDR=0", command)
         self.assertIn("--env=MESA_LOADER_DRIVER_OVERRIDE=zink", command)

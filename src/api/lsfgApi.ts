@@ -47,6 +47,7 @@ export interface InstalledGame {
 export interface GlobalConfig {
   dll: string;
   no_fp16: boolean;
+  debug_log?: boolean;
 }
 
 export interface WorkaroundState {
@@ -124,6 +125,8 @@ export interface FlatpakApp {
   runtime?: string | null;
   runtime_branch?: string | null;
   runtime_ready: boolean;
+  layer_v21?: boolean;
+  hdr_ready?: boolean;
   prepared: boolean;
   owned: boolean;
   enabled: boolean;
@@ -179,4 +182,11 @@ export const setWorkaroundState = callable<[
 ], WorkaroundStateResult>("set_workaround_state");
 export const removeWorkaroundState = callable<[string], WorkaroundStateResult>("remove_workaround_state");
 export const getWorkaroundApps = callable<[], WorkaroundAppsResult>("get_workaround_apps");
+export interface Capabilities extends ApiResult {
+  gamescope_version?: string | null;
+  gamescope_wsi_ready?: boolean;
+  default_workaround_state?: WorkaroundState;
+}
+
+export const getCapabilities = callable<[], Capabilities>("get_capabilities");
 export const getDebugFileContents = callable<[], DebugFileContentsResult>("get_debug_file_contents");

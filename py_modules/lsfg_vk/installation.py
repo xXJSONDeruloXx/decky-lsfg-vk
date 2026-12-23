@@ -1,5 +1,4 @@
 import os
-import platform
 import shutil
 import tarfile
 import tempfile
@@ -14,8 +13,10 @@ from .constants import (
     ARCHIVE_FILENAME,
     BIN_DIR,
     CLI_FILENAME,
+    INSTALLED_MARKER_FILENAME,
     JSON_FILENAME,
     JSON_X86_FILENAME,
+    LAYER_VERSION,
     LEGACY_JSON_FILENAME,
     LEGACY_LIB_FILENAME,
     LIB_FILENAME,
@@ -25,13 +26,10 @@ from .constants import (
     UI_FILENAME,
     UI_ICON_FILENAME,
 )
+from .capabilities import host_is_aarch64
 from .runtime_service import RuntimeService
 from .steam_service import SteamService
 from .types import InstallationCheckResponse, InstallationResponse, UninstallationResponse
-
-
-def host_is_aarch64() -> bool:
-    return platform.machine().lower() in ("aarch64", "arm64")
 
 
 class InstallationService(BaseService):
@@ -53,9 +51,37 @@ class InstallationService(BaseService):
         self.legacy_json_file = self.local_share_dir / LEGACY_JSON_FILENAME
         self.is_aarch64 = host_is_aarch64()
 
+    @property
+    def installed_marker_path(self) -> Path:
+        return self.config_dir / INSTALLED_MARKER_FILENAME
+
+    def _bundled_archive_name(self) -> str:
+        return ARCHIVE_AARCH64_FILENAME if self.is_aarch64 else ARCHIVE_FILENAME
+
+    def _required_files(self) -> list[Path]:
+        required = [self.cli_file, self.lib_file, self.json_file, self.config_file_path]
+        if not self.is_aarch64:
+            required += [self.lib_x86_file, self.json_x86_file]
+        return required
+
+    def needs_upgrade(self) -> bool:
+        if not all(path.is_file() for path in self._required_files()):
+            return False
+        try:
+            installed = self.installed_marker_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            installed = ""
+        return installed != self._bundled_archive_name()
+
+    def upgrade_if_needed(self) -> InstallationResponse | None:
+        if not self.needs_upgrade():
+            return None
+        self.log.info(f"Upgrading installed lsfg-vk to {LAYER_VERSION}")
+        return self.install()
+
     def install(self) -> InstallationResponse:
         try:
-            archive_name = ARCHIVE_AARCH64_FILENAME if self.is_aarch64 else ARCHIVE_FILENAME
+            archive_name = self._bundled_archive_name()
             archive_path = Path(__file__).parent.parent.parent / BIN_DIR / archive_name
             if not archive_path.exists():
                 raise FileNotFoundError(f"{archive_name} not found at {archive_path}")
@@ -63,10 +89,12 @@ class InstallationService(BaseService):
             profile_data = self._prepare_config()
             self._remove_legacy_layer_files()
             self._install_archive(archive_path)
-            content = ConfigurationManager.generate_toml_content_multi_profile(profile_data)
-            self.runtime_service.validate_config_content(content)
-            self._write_file(self.config_file_path, content, 0o644)
-            return self._success_response(InstallationResponse, "lsfg-vk 2.0.0 installed successfully")
+            self._write_config_files(profile_data, self.runtime_service.validate_config_content)
+            self._write_file(self.installed_marker_path, archive_name + "\n", 0o644)
+            return self._success_response(
+                InstallationResponse,
+                f"lsfg-vk {LAYER_VERSION} installed successfully",
+            )
         except Exception as error:
             self.log.error(f"Error installing lsfg-vk: {error}")
             return self._error_response(InstallationResponse, str(error))
@@ -192,9 +220,7 @@ class InstallationService(BaseService):
             if profile_data["global_config"].get("dll") == dll_path:
                 return
             profile_data["global_config"]["dll"] = dll_path
-            content = ConfigurationManager.generate_toml_content_multi_profile(profile_data)
-            self.runtime_service.validate_config_content(content)
-            self._write_file(self.config_file_path, content, 0o644)
+            self._write_config_files(profile_data, self.runtime_service.validate_config_content)
             self.log.info(f"Repaired lsfg-vk DLL path: {dll_path}")
         except Exception as error:
             self.log.warning(f"Could not repair lsfg-vk DLL path: {error}")
@@ -224,10 +250,7 @@ class InstallationService(BaseService):
 
     def check_installation(self) -> InstallationCheckResponse:
         try:
-            required = [self.cli_file, self.lib_file, self.json_file, self.config_file_path]
-            if not self.is_aarch64:
-                required += [self.lib_x86_file, self.json_x86_file]
-            installed = all(path.is_file() for path in required)
+            installed = all(path.is_file() for path in self._required_files())
             if installed:
                 self._repair_dll_path()
             lossless_scaling = self.runtime_service.check_lossless_scaling()
@@ -262,6 +285,8 @@ class InstallationService(BaseService):
                     self.legacy_json_file,
                     self.legacy_script_path,
                     self.config_file_path,
+                    self.flatpak_config_file_path,
+                    self.installed_marker_path,
                 )
                 if self._remove_if_exists(path)
             ]

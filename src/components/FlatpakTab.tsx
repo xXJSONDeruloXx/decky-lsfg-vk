@@ -228,7 +228,7 @@ export function FlatpakTab({
       {selected.enabled && config && (
         <>
           <FpsMultiplierControl config={config} onConfigChange={changeConfig} />
-          <ConfigurationSection config={config} onConfigChange={changeConfig} />
+          <ConfigurationSection config={config} onConfigChange={changeConfig} layerV21={selected.layer_v21 === true} hdrReady={selected.hdr_ready === true} />
           <FlatpakWorkaroundsSection
             state={selected.workarounds}
             disabled={busy}
