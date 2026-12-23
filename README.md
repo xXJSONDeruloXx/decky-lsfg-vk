@@ -39,7 +39,7 @@ Decky LSFG-VK is a Decky plugin that streamlines the installation of **lsfg-vk**
 
 - **FPS Multiplier**: Choose 2x, 3x, or 4x frame generation
 - **Flow Scale**: Adjust motion estimation quality (lower = better performance, higher = better quality)
-- **Performance Mode**: Uses a lighter processing model (recommended for most games)
+- **Performance Mode**: Uses a lighter LSFG 3.1 model (recommended for most games)
 - **FP16 Acceleration**: Use half-precision acceleration when supported
 
 ## Feedback and Support
