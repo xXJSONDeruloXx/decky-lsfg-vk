@@ -39,8 +39,11 @@ def host_layer_supports_v21() -> bool:
 
 @functools.lru_cache(maxsize=4)
 def _version_from_binary(path: str) -> Optional[str]:
+    # Decky's bundled libraries can keep the system gamescope from starting.
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
     try:
-        result = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=5, check=False)
+        result = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=5, check=False, env=env)
     except (OSError, subprocess.SubprocessError):
         return None
     match = re.search(r"gamescope version\s+v?(\S+)", f"{result.stdout}\n{result.stderr}")

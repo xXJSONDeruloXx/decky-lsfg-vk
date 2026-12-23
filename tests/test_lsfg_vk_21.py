@@ -231,6 +231,14 @@ class GamescopeTests(unittest.TestCase):
         with running, which, run:
             self.assertEqual(capabilities.gamescope_version(), "3.17.2")
 
+    def test_version_check_ignores_decky_library_path(self):
+        capabilities._version_from_binary.cache_clear()
+        output = Mock(stdout="gamescope version 3.17.0\n", stderr="")
+        with patch.dict(capabilities.os.environ, {"LD_LIBRARY_PATH": "/tmp/_MEI"}), \
+                patch.object(capabilities.subprocess, "run", return_value=output) as run:
+            self.assertEqual(capabilities._version_from_binary("/opt/gamescope"), "3.17.0")
+        self.assertNotIn("LD_LIBRARY_PATH", run.call_args.kwargs["env"])
+
 
 if __name__ == "__main__":
     unittest.main()
