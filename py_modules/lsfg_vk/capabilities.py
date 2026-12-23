@@ -8,11 +8,7 @@ import shutil
 import subprocess
 from typing import Any, Dict, Optional, Tuple
 
-from .constants import (
-    AARCH64_LAYER_VERSION,
-    GAMESCOPE_WSI_READY_VERSION,
-    LAYER_VERSION,
-)
+from .constants import GAMESCOPE_WSI_READY_VERSION
 
 Version = Tuple[int, ...]
 
@@ -26,15 +22,6 @@ def parse_version(value: str) -> Optional[Version]:
     if not match:
         return None
     return tuple(int(part) for part in match.groups() if part is not None)
-
-
-def host_layer_version() -> str:
-    return AARCH64_LAYER_VERSION if host_is_aarch64() else LAYER_VERSION
-
-
-def host_layer_supports_v21() -> bool:
-    parsed = parse_version(host_layer_version())
-    return parsed is not None and parsed[:2] >= (2, 1)
 
 
 @functools.lru_cache(maxsize=4)
@@ -78,8 +65,6 @@ def gamescope_wsi_ready(version: Optional[str] = None) -> bool:
 def describe() -> Dict[str, Any]:
     gamescope = gamescope_version()
     return {
-        "layer_version": host_layer_version(),
-        "layer_v21": host_layer_supports_v21(),
         "gamescope_version": gamescope,
         "gamescope_wsi_ready": gamescope_wsi_ready(gamescope),
     }

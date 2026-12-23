@@ -24,15 +24,14 @@ const HDR_OPTIONS: { data: HdrMode; label: string }[] = [
 
 export function ConfigurationSection({ config, onConfigChange, layerV21 = true, hdrReady = true }: ConfigurationSectionProps) {
   const capabilities = useCapabilities();
-  const v21 = layerV21 && capabilities?.layer_v21 === true;
   const hdrMode = hdrModeOf(config);
-  const showHdr = v21 && hdrReady && (capabilities?.gamescope_wsi_ready === true || hdrMode !== "off");
+  const showHdr = layerV21 && hdrReady && (capabilities?.gamescope_wsi_ready === true || hdrMode !== "off");
   const hdrOptions = hdrMode === "custom"
     ? [...HDR_OPTIONS, { data: "custom" as HdrMode, label: "Custom" }]
     : HDR_OPTIONS;
 
   return <>
-    {v21 && (
+    {layerV21 && (
       <PanelSectionRow>
         <DropdownItem
           label="Model"

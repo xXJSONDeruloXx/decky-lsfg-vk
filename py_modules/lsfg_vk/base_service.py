@@ -31,12 +31,9 @@ class BaseService:
         return self.user_home / ".local/state/lsfg-vk/lsfg-vk.log"
 
     def _write_config_files(self, profile_data: Dict[str, Any], validate=None) -> None:
-        from .capabilities import host_layer_supports_v21
         from .config_schema import ConfigurationManager
 
-        host = ConfigurationManager.generate_toml_content_multi_profile(
-            profile_data, layer_v21=host_layer_supports_v21()
-        )
+        host = ConfigurationManager.generate_toml_content_multi_profile(profile_data)
         flatpak = ConfigurationManager.generate_toml_content_multi_profile(
             profile_data, layer_v21=False
         )

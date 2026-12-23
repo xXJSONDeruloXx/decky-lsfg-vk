@@ -112,8 +112,7 @@ class ConfigFileTests(unittest.TestCase):
         self.tempdir.cleanup()
 
     def test_flatpak_copy_omits_keys_its_older_layer_rejects(self):
-        with patch.object(capabilities, "host_layer_supports_v21", return_value=True):
-            result = self.service.update_game_config("123", "Game", {"model": "lsfg-3.1", "hdr_mode": "hdr10"})
+        result = self.service.update_game_config("123", "Game", {"model": "lsfg-3.1", "hdr_mode": "hdr10"})
         self.assertTrue(result["success"], result)
         host = _parsed_profile(self.service.config_file_path.read_text(encoding="utf-8"))
         flatpak = _parsed_profile(self.service.flatpak_config_file_path.read_text(encoding="utf-8"))
@@ -125,9 +124,8 @@ class ConfigFileTests(unittest.TestCase):
     def test_debug_log_toggle_round_trips_and_starts_a_fresh_log(self):
         self.service.debug_log_path.parent.mkdir(parents=True)
         self.service.debug_log_path.write_text("old run", encoding="utf-8")
-        with patch.object(capabilities, "host_layer_supports_v21", return_value=True):
-            self.assertTrue(self.service.update_game_config("123", "Game", {})["success"])
-            result = self.service.update_global_config({"debug_log": True})
+        self.assertTrue(self.service.update_game_config("123", "Game", {})["success"])
+        result = self.service.update_global_config({"debug_log": True})
         self.assertTrue(result["success"], result)
         self.assertTrue(result["global_config"]["debug_log"])
         self.assertEqual(self.service.debug_log_path.read_text(encoding="utf-8"), "")
@@ -137,8 +135,7 @@ class ConfigFileTests(unittest.TestCase):
         self.assertNotIn("log_level", flatpak)
         self.assertTrue(self.service.get_game_configs()["global_config"]["debug_log"])
 
-        with patch.object(capabilities, "host_layer_supports_v21", return_value=True):
-            result = self.service.update_global_config({"debug_log": False})
+        result = self.service.update_global_config({"debug_log": False})
         host = tomllib.loads(self.service.config_file_path.read_text(encoding="utf-8"))["global"]
         self.assertFalse(result["global_config"]["debug_log"])
         self.assertNotIn("log_level", host)
@@ -176,6 +173,13 @@ class UpgradeTests(unittest.TestCase):
         self._install_files()
         self.assertEqual(self.service.upgrade_if_needed(), {"success": True})
         self.service.install.assert_called_once()
+
+    def test_aarch64_20_install_is_upgraded(self):
+        self.service.is_aarch64 = True
+        self._install_files()
+        self.service.installed_marker_path.write_text("lsfg-vk-2.0.0-aarch64.tar.xz\n", encoding="utf-8")
+        self.assertEqual(self.service.upgrade_if_needed(), {"success": True})
+        self.assertEqual(self.service._bundled_archive_name(), "lsfg-vk-2.1.0-aarch64.tar.xz")
 
     def test_current_install_is_not_reinstalled(self):
         self._install_files()

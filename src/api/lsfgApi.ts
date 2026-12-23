@@ -183,8 +183,6 @@ export const setWorkaroundState = callable<[
 export const removeWorkaroundState = callable<[string], WorkaroundStateResult>("remove_workaround_state");
 export const getWorkaroundApps = callable<[], WorkaroundAppsResult>("get_workaround_apps");
 export interface Capabilities extends ApiResult {
-  layer_version?: string;
-  layer_v21?: boolean;
   gamescope_version?: string | null;
   gamescope_wsi_ready?: boolean;
   default_workaround_state?: WorkaroundState;

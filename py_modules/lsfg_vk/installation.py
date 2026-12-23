@@ -16,6 +16,7 @@ from .constants import (
     INSTALLED_MARKER_FILENAME,
     JSON_FILENAME,
     JSON_X86_FILENAME,
+    LAYER_VERSION,
     LEGACY_JSON_FILENAME,
     LEGACY_LIB_FILENAME,
     LIB_FILENAME,
@@ -25,7 +26,7 @@ from .constants import (
     UI_FILENAME,
     UI_ICON_FILENAME,
 )
-from .capabilities import host_is_aarch64, host_layer_version
+from .capabilities import host_is_aarch64
 from .runtime_service import RuntimeService
 from .steam_service import SteamService
 from .types import InstallationCheckResponse, InstallationResponse, UninstallationResponse
@@ -75,7 +76,7 @@ class InstallationService(BaseService):
     def upgrade_if_needed(self) -> InstallationResponse | None:
         if not self.needs_upgrade():
             return None
-        self.log.info(f"Upgrading installed lsfg-vk to {host_layer_version()}")
+        self.log.info(f"Upgrading installed lsfg-vk to {LAYER_VERSION}")
         return self.install()
 
     def install(self) -> InstallationResponse:
@@ -92,7 +93,7 @@ class InstallationService(BaseService):
             self._write_file(self.installed_marker_path, archive_name + "\n", 0o644)
             return self._success_response(
                 InstallationResponse,
-                f"lsfg-vk {host_layer_version()} installed successfully",
+                f"lsfg-vk {LAYER_VERSION} installed successfully",
             )
         except Exception as error:
             self.log.error(f"Error installing lsfg-vk: {error}")
