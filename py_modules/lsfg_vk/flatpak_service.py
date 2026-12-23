@@ -715,16 +715,27 @@ class FlatpakService(BaseService):
                 moved.append(app_id)
         return moved
 
-    def ensure_gamescope_for_prepared_apps(self) -> list[str]:
+    def refresh_prepared_extensions(self) -> list[str]:
         if self.flatpak_command is None and not self.check_flatpak_available():
             return []
+        state = self._read_state()
+        owned = self._owned_branches(state)
         branches = set()
-        for app_id in list(self._read_state()["prepared_apps"]):
+        for app_id in list(state["prepared_apps"]):
             try:
                 branches.add(self._resolve_runtime(app_id)[1])
             except Exception:
                 continue
-        return sorted(branch for branch in branches if self.ensure_gamescope_extension(branch))
+        ready = []
+        for branch in sorted(branches):
+            if branch in owned:
+                result = self.install_extension(branch)
+                if not result.get("success"):
+                    self.log.warning(f"Could not update the lsfg-vk Flatpak extension for {branch}: {result.get('error')}")
+            if self.ensure_gamescope_extension(branch):
+                ready.append(branch)
+        self.repoint_prepared_apps()
+        return ready
 
     def remove_app_override(self, app_id: str):
         try:

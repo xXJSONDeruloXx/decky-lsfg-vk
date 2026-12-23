@@ -275,6 +275,39 @@ class FlatpakServiceTests(unittest.TestCase):
         content = self.service._override_path("com.example.Game").read_text(encoding="utf-8")
         self.assertIn("LSFGVK_CONFIG=" + str(self.service.flatpak_config_file_path), content)
 
+    def test_startup_updates_owned_extensions_to_v21(self):
+        self.assertTrue(self.service.prepare_app("com.example.Game")["success"])
+        self.assertIn("LSFGVK_CONFIG=" + str(self.service.flatpak_config_file_path),
+                      self.service._override_path("com.example.Game").read_text(encoding="utf-8"))
+
+        def run(args, **kwargs):
+            if args[0] == "install" and ".lsfgvk/" in args[-1]:
+                self.layer_bytes = b"lsfg-vk 2.1 layer transfer_function"
+            return self._run_flatpak_command(args, **kwargs)
+
+        self.service._verified_branches.clear()
+        self.service._gamescope_branches.clear()
+        self.service._run_flatpak_command = Mock(side_effect=run)
+
+        self.assertEqual(self.service.refresh_prepared_extensions(), ["24.08"])
+
+        installs = [call.args[0] for call in self.service._run_flatpak_command.call_args_list if call.args[0][0] == "install"]
+        self.assertIn(["install", "--user", "--noninteractive", "--or-update", "flathub",
+                       "org.freedesktop.Platform.VulkanLayer.lsfgvk/x86_64/24.08"], installs)
+        self.assertIn("LSFGVK_CONFIG=" + str(self.service.config_file_path),
+                      self.service._override_path("com.example.Game").read_text(encoding="utf-8"))
+
+    def test_startup_leaves_system_extensions_alone(self):
+        self.system_branches = {"24.08"}
+        self.assertTrue(self.service.prepare_app("com.example.Game")["success"])
+        self.service._run_flatpak_command.reset_mock()
+
+        self.service.refresh_prepared_extensions()
+
+        commands = [call.args[0] for call in self.service._run_flatpak_command.call_args_list]
+        self.assertFalse([args for args in commands if args[0] == "install" and ".lsfgvk/" in args[-1]])
+        self.assertEqual(self.user_branches, set())
+
     def test_debug_log_follows_the_global_setting(self):
         self.assertTrue(self.service.prepare_app("com.example.Game")["success"])
         override = self.service._override_path("com.example.Game")

@@ -234,16 +234,16 @@ class Plugin:
                 decky.logger.info(f"Updated Flatpak overrides: {', '.join(moved)}")
         except Exception as error:
             decky.logger.error(f"Could not update Flatpak config paths: {error}")
-        asyncio.get_running_loop().run_in_executor(None, self._ensure_flatpak_gamescope)
+        asyncio.get_running_loop().run_in_executor(None, self._refresh_flatpak_extensions)
         decky.logger.info("decky-lsfg-vk plugin loaded")
 
-    def _ensure_flatpak_gamescope(self):
+    def _refresh_flatpak_extensions(self):
         try:
-            branches = self.flatpak_service.ensure_gamescope_for_prepared_apps()
+            branches = self.flatpak_service.refresh_prepared_extensions()
             if branches:
-                decky.logger.info(f"gamescope Flatpak extension ready for {', '.join(branches)}")
+                decky.logger.info(f"Flatpak extensions ready for {', '.join(branches)}")
         except Exception as error:
-            decky.logger.error(f"Could not set up the gamescope Flatpak extension: {error}")
+            decky.logger.error(f"Could not update the Flatpak extensions: {error}")
 
     async def _unload(self):
         decky.logger.info("decky-lsfg-vk plugin unloaded")
