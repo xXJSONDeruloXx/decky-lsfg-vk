@@ -24,6 +24,7 @@ const HDR_OPTIONS: { data: HdrMode; label: string }[] = [
 
 export function ConfigurationSection({ config, onConfigChange, layerV21 = true, hdrReady = true }: ConfigurationSectionProps) {
   const capabilities = useCapabilities();
+  const lsfg4 = layerV21 && config.model === "lsfg-4.0";
   const hdrMode = hdrModeOf(config);
   const showHdr = layerV21 && hdrReady && (capabilities?.gamescope_wsi_ready === true || hdrMode !== "off");
   const hdrOptions = hdrMode === "custom"
@@ -45,7 +46,13 @@ export function ConfigurationSection({ config, onConfigChange, layerV21 = true, 
       <SliderField label={`Flow Scale (${Math.round(config.flow_scale * 100)}%)`} value={config.flow_scale} min={0.25} max={1} step={0.01} onChange={(value) => onConfigChange(FLOW_SCALE, value)} />
     </PanelSectionRow>
     <PanelSectionRow>
-      <ToggleField label="Performance Mode" checked={config.performance_mode} onChange={(value) => onConfigChange(PERFORMANCE_MODE, value)} />
+      <ToggleField
+        label="Performance Mode"
+        description={lsfg4 ? "Not available with LSFG 4" : layerV21 ? "Forces LSFG 3.1" : undefined}
+        disabled={lsfg4}
+        checked={config.performance_mode && !lsfg4}
+        onChange={(value) => onConfigChange(PERFORMANCE_MODE, value)}
+      />
     </PanelSectionRow>
     {showHdr && (
       <PanelSectionRow>

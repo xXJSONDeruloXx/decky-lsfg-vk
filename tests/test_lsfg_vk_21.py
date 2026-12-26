@@ -57,6 +57,34 @@ class ConfigSchemaTests(unittest.TestCase):
         for key in ("model", "color_space", "transfer_function"):
             self.assertNotIn(key, profile)
 
+    def test_model_and_performance_mode_save_and_load(self):
+        for model, performance, written in (
+            ("default", False, None),
+            ("default", True, "LSFG-3.1"),
+            ("lsfg-3.1", False, "lsfg-3.1"),
+            ("lsfg-3.1", True, "lsfg-3.1"),
+            ("lsfg-4.0", False, "lsfg-4.0"),
+            ("lsfg-4.0", True, "lsfg-4.0"),
+        ):
+            with self.subTest(model=model, performance=performance):
+                content = ConfigurationManager.generate_toml_content_multi_profile(
+                    _profile(model=model, performance_mode=performance)
+                )
+                self.assertEqual(_parsed_profile(content).get("model"), written)
+                data = ConfigurationManager.parse_toml_content_multi_profile(content)
+                config = data["profiles"]["Game"]
+                self.assertEqual((config["model"], config["performance_mode"]), (model, performance))
+                self.assertEqual(ConfigurationManager.generate_toml_content_multi_profile(data), content)
+
+    def test_v20_performance_profile_keeps_lsfg_31(self):
+        old = ConfigurationManager.generate_toml_content_multi_profile(
+            _profile(performance_mode=True), layer_v21=False
+        )
+        self.assertNotIn("model", _parsed_profile(old))
+        data = ConfigurationManager.parse_toml_content_multi_profile(old)
+        new = _parsed_profile(ConfigurationManager.generate_toml_content_multi_profile(data))
+        self.assertEqual((new["model"], new["performance_mode"]), ("LSFG-3.1", True))
+
     def test_hdr_mode_sets_both_color_keys(self):
         for mode, expected in (
             ("hdr10", ("hdr10", "pq")),

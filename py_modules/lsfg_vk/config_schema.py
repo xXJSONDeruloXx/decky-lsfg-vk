@@ -34,6 +34,9 @@ GLOBAL_DEFAULTS: Dict[str, Any] = {"dll": "", "no_fp16": False, "debug_log": Fal
 DEBUG_LOG_FILE = "~/.local/state/lsfg-vk/lsfg-vk.log"
 
 MODELS = ("default", "lsfg-4.0", "lsfg-3.1")
+# Model written for Auto with Performance Mode, which only LSFG 3.1 supports.
+# lsfg-vk treats it as "lsfg-3.1"; the capitals tell us on load that it was Auto.
+AUTO_PERFORMANCE_MODEL = "LSFG-3.1"
 COLOR_SPACES = ("srgb", "hdr10", "scrgb", "dcip3")
 TRANSFER_FUNCTIONS = ("srgb", "linear", "pq", "hlg", "scrgbnl", "dcip3")
 V21_PROFILE_KEYS = ("model", "color_space", "transfer_function")
@@ -141,6 +144,8 @@ class ConfigurationManager:
                 f"preserve_swapchain_image_count = {_toml_value(config['preserve_swapchain_image_count'])}",
             ])
             if layer_v21:
+                if config["performance_mode"] and config["model"] == "default":
+                    config["model"] = AUTO_PERFORMANCE_MODEL
                 lines.extend(
                     f"{key} = {_toml_value(config[key])}"
                     for key in V21_PROFILE_KEYS
@@ -163,6 +168,8 @@ class ConfigurationManager:
         profiles: Dict[str, Dict[str, Any]] = {}
         for profile in data.get("profile", []):
             name = str(profile.get("name", ""))
+            if profile.get("performance_mode") and profile.get("model") == AUTO_PERFORMANCE_MODEL:
+                profile["model"] = "default"
             config = ConfigurationManager.validate_config({
                 **profile,
                 **global_config,
