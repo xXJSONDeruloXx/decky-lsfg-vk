@@ -19,6 +19,9 @@ from lsfg_vk.wrapper_service import WrapperService
 
 class WrapperServiceTests(unittest.TestCase):
     def setUp(self):
+        gamescope = patch("lsfg_vk.wrapper_service.gamescope_wsi_ready", return_value=False)
+        gamescope.start()
+        self.addCleanup(gamescope.stop)
         self.tempdir = tempfile.TemporaryDirectory()
         self.home = Path(self.tempdir.name) / "home" / "deck"
         self.home.mkdir(parents=True)

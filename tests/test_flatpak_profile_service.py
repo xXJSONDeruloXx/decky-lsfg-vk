@@ -3,7 +3,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 sys.modules.setdefault(
@@ -121,6 +121,9 @@ class FakeFlatpakService:
 
 class FlatpakProfileServiceTests(unittest.TestCase):
     def setUp(self):
+        gamescope = patch("lsfg_vk.flatpak_profile_service.gamescope_wsi_ready", return_value=False)
+        gamescope.start()
+        self.addCleanup(gamescope.stop)
         self.tempdir = tempfile.TemporaryDirectory()
         self.home = Path(self.tempdir.name) / "home" / "deck"
         self.home.mkdir(parents=True)
