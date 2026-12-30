@@ -124,6 +124,14 @@ export function SettingsTab(props: SettingsTabProps) {
                 onChange={(value) => void onGlobalConfigChange({ ...globalConfig, no_fp16: !value })}
               />
             </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField
+                label="Debug log"
+                description="Saves lsfg-vk's log for bug reports. Shown in the config file tab."
+                checked={globalConfig.debug_log === true}
+                onChange={(value) => void onGlobalConfigChange({ ...globalConfig, debug_log: value })}
+              />
+            </PanelSectionRow>
           </PanelSection>
           <PanelSection title="Advanced">
             <PanelSectionRow>

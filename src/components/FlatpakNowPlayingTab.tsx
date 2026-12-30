@@ -32,7 +32,7 @@ export function FlatpakNowPlayingTab({ app, launcher, onConfigChange }: Props) {
         ].filter((detail): detail is string => detail !== null)}
       />
       <FpsMultiplierControl config={app.config} onConfigChange={changeConfig} />
-      <ConfigurationSection config={app.config} onConfigChange={changeConfig} />
+      <ConfigurationSection config={app.config} onConfigChange={changeConfig} layerV21={app.layer_v21 === true} hdrReady={app.hdr_ready === true} />
     </Focusable>
   );
 }

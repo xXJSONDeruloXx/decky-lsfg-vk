@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from .capabilities import gamescope_wsi_ready
 from .configuration import ConfigurationService
+from .constants import dxvk_frame_cap
 from .flatpak_service import FlatpakService
 
 
@@ -27,10 +29,11 @@ class FlatpakProfileService:
 
     @classmethod
     def default_state(cls) -> Dict[str, Any]:
+        legacy = not gamescope_wsi_ready()
         return {
             "dxvkFrameRate": 0,
-            "disableGamescopeWsi": True,
-            "disableHdr": True,
+            "disableGamescopeWsi": legacy,
+            "disableHdr": legacy,
             "disableSteamdeckMode": False,
             "disableVkbasalt": False,
             "enableZink": False,
@@ -76,7 +79,7 @@ class FlatpakProfileService:
 
     @staticmethod
     def _dxvk_config(frame_rate: int) -> str:
-        return f"dxvk.maxFrameRate = {frame_rate}" if frame_rate > 0 else ""
+        return dxvk_frame_cap(frame_rate) if frame_rate > 0 else ""
 
     def _apply_state(self, app_id: str, workaround_state: Dict[str, Any]) -> Dict[str, Any]:
         workaround_state = self._validate_state(workaround_state)

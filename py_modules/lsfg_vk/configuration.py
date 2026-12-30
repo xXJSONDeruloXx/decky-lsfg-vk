@@ -14,13 +14,12 @@ class ConfigurationService(BaseService):
         self.runtime_service = runtime_service or RuntimeService(logger=self.log)
 
     def _default_data(self) -> ProfileData:
-        return {"profiles": {}, "global_config": {"dll": "", "no_fp16": False}}
+        return {"profiles": {}, "global_config": {"dll": "", "no_fp16": False, "debug_log": False}}
 
     def _reset_legacy_config(self, version: Any) -> ProfileData:
         data = self._default_data()
         self._remove_if_exists(self.config_file_path)
-        content = ConfigurationManager.generate_toml_content_multi_profile(data)
-        self._write_file(self.config_file_path, content)
+        self._write_config_files(data)
         self.log.warning(
             f"Removed legacy lsfg-vk configuration version {version!r}; reset conf.toml to v2 defaults"
         )
@@ -38,9 +37,7 @@ class ConfigurationService(BaseService):
             return self._reset_legacy_config(error.version)
 
     def _save_profile_data(self, data: ProfileData) -> None:
-        content = ConfigurationManager.generate_toml_content_multi_profile(data)
-        self.runtime_service.validate_config_content(content)
-        self._write_file(self.config_file_path, content, 0o644)
+        self._write_config_files(data, self.runtime_service.validate_config_content)
 
     @staticmethod
     def _profile_name(data: ProfileData, appid: str, game_name: str) -> str:
@@ -91,12 +88,17 @@ class ConfigurationService(BaseService):
     def update_global_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
         try:
             data = self._get_profile_data()
+            was_logging = bool(data["global_config"].get("debug_log"))
             merged_config = {**data["global_config"], **config}
             validated = self._public_config(merged_config)
             data["global_config"] = {
                 "dll": validated["dll"],
                 "no_fp16": validated["no_fp16"],
+                "debug_log": validated["debug_log"],
             }
+            if validated["debug_log"] and not was_logging:
+                self.debug_log_path.parent.mkdir(parents=True, exist_ok=True)
+                self.debug_log_path.write_text("", encoding="utf-8")
             self._save_profile_data(data)
             return self._success_response(dict, global_config=dict(data["global_config"]))
         except Exception as error:

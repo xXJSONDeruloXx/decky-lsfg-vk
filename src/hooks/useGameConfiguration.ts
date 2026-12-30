@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuickAccessVisible } from "@decky/api";
 import { Router } from "@decky/ui";
-import { getGameConfigs, getInstalledGames, getWorkaroundApps, getWorkaroundState, removeWorkaroundState, resetGameConfig, resetGameConfigs, setWorkaroundState, updateGameConfig, updateGlobalConfig as saveGlobalConfig, type GameConfigEntry, type GlobalConfig, type InstalledGame, type WorkaroundApp, type WorkaroundState } from "../api/lsfgApi";
+import { getGameConfigs, getInstalledGames, getWorkaroundApps, getWorkaroundState, removeWorkaroundState, resetGameConfig, resetGameConfigs, setWorkaroundState, updateGameConfig, updateGlobalConfig as saveGlobalConfig, type GameConfigEntry, type GlobalConfig, type InstalledGame, type WorkaroundApp } from "../api/lsfgApi";
 import { ConfigurationData, getDefaults } from "../config/configSchema";
 import { getDefaultWrapperPath, installWrapperIntegration, removeWrapperIntegration } from "../utils/steamLaunchOptions";
+import { loadDefaultWorkaroundState } from "./useCapabilities";
 import { getTargetSource, mergeGameTargets, type GameTarget, type KnownGameSource } from "../utils/gameTargets";
 import { showErrorToast } from "../utils/toastUtils";
 
@@ -39,15 +40,6 @@ function mergeInstalledGames(backendGames: InstalledGame[], shortcutGames: Insta
   }
   return Array.from(games.values());
 }
-
-const DEFAULT_WORKAROUND_STATE: WorkaroundState = {
-  dxvkFrameRate: 0,
-  disableGamescopeWsi: true,
-  disableHdr: true,
-  disableSteamdeckMode: false,
-  disableVkbasalt: false,
-  enableZink: false,
-};
 
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
@@ -154,7 +146,7 @@ export function useGameConfiguration() {
       const existing = await getWorkaroundState(target.appid);
       if (!existing.success) throw new Error(existing.error || "Could not read workaround state");
       wrapperPath = existing.wrapper_path || getDefaultWrapperPath();
-      const state = existing.state || { ...DEFAULT_WORKAROUND_STATE };
+      const state = existing.state || await loadDefaultWorkaroundState();
       const commandTokenAdded = existing.command_token_added === true;
       newState = !existing.state;
       integration = await installWrapperIntegration(

@@ -15,20 +15,12 @@ import {
   type SteamLaunchOptionsSnapshot,
 } from "../utils/steamLaunchOptions";
 import { showErrorToast } from "../utils/toastUtils";
+import { loadDefaultWorkaroundState } from "./useCapabilities";
 
 export type WorkaroundField = keyof WorkaroundState;
 export type WorkaroundLoadStatus = "loading" | "ready" | "error";
 
 const SLIDER_DEBOUNCE_MS = 250;
-
-const DEFAULT_WORKAROUND_STATE: WorkaroundState = {
-  dxvkFrameRate: 0,
-  disableGamescopeWsi: true,
-  disableHdr: true,
-  disableSteamdeckMode: false,
-  disableVkbasalt: false,
-  enableZink: false,
-};
 
 interface PendingSliderUpdate {
   timer: number;
@@ -85,7 +77,7 @@ async function adoptWorkaroundState(
     integration = await installWrapperIntegration(Number(appId), nonSteam, wrapperPath, false, launchOptionsManaged);
     const finalized = await setWorkaroundState(
       appId,
-      DEFAULT_WORKAROUND_STATE,
+      await loadDefaultWorkaroundState(),
       integration.commandTokenAdded,
       nonSteam,
     );

@@ -102,7 +102,7 @@ class InstallationConfigTests(unittest.TestCase):
 
     def test_host_architecture_follows_python_machine(self):
         for machine, expected in (("aarch64", True), ("arm64", True), ("x86_64", False)):
-            with patch("lsfg_vk.installation.platform.machine", return_value=machine):
+            with patch("lsfg_vk.capabilities.platform.machine", return_value=machine):
                 self.assertEqual(host_is_aarch64(), expected, machine)
 
     def test_x86_archive_still_requires_32_bit_layer(self):

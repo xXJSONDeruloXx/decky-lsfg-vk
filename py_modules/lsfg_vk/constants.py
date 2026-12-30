@@ -7,8 +7,12 @@ CONFIG_DIR = ".config/lsfg-vk"
 SCRIPT_NAME = "lsfg"
 WRAPPER_FILENAME = ".lsfg"
 CONFIG_FILENAME = "conf.toml"
-ARCHIVE_FILENAME = "lsfg-vk-2.0.0.tar.xz"
-ARCHIVE_AARCH64_FILENAME = "lsfg-vk-2.0.0-aarch64.tar.xz"
+FLATPAK_CONFIG_FILENAME = "conf.flatpak.toml"
+INSTALLED_MARKER_FILENAME = ".decky-installed-archive"
+LAYER_VERSION = "2.1.0"
+ARCHIVE_FILENAME = f"lsfg-vk-{LAYER_VERSION}.tar.xz"
+ARCHIVE_AARCH64_FILENAME = f"lsfg-vk-{LAYER_VERSION}-aarch64.tar.xz"
+GAMESCOPE_WSI_READY_VERSION = (3, 17, 0)
 LIB_FILENAME = "liblsfg-vk-layer.so"
 LIB_X86_FILENAME = "liblsfg-vk-layer.x86.so"
 JSON_FILENAME = "VkLayer_LSFGVK_frame_generation.json"
@@ -24,3 +28,7 @@ LEGACY_LIB_FILENAME = "liblsfg-vk.so"
 LEGACY_JSON_FILENAME = "VkLayer_LS_frame_generation.json"
 
 BIN_DIR = "bin"
+
+
+def dxvk_frame_cap(frame_rate: int) -> str:
+    return "; ".join(f"{key}.maxFrameRate = {frame_rate}" for key in ("dxgi", "d3d9", "dxvk"))

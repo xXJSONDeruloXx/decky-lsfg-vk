@@ -5,7 +5,7 @@ from typing import Any, Dict, Optional, TypeVar
 
 import decky
 
-from .constants import CONFIG_DIR, CONFIG_FILENAME, LOCAL_BIN, LOCAL_LIB, SCRIPT_NAME, VULKAN_LAYER_DIR
+from .constants import CONFIG_DIR, CONFIG_FILENAME, FLATPAK_CONFIG_FILENAME, LOCAL_BIN, LOCAL_LIB, SCRIPT_NAME, VULKAN_LAYER_DIR
 
 ResponseType = TypeVar("ResponseType", bound=Dict[str, Any])
 
@@ -21,6 +21,28 @@ class BaseService:
         self.legacy_script_path = self.user_home / SCRIPT_NAME
         self.config_dir = self.user_home / CONFIG_DIR
         self.config_file_path = self.config_dir / CONFIG_FILENAME
+
+    @property
+    def flatpak_config_file_path(self) -> Path:
+        return self.config_dir / FLATPAK_CONFIG_FILENAME
+
+    @property
+    def debug_log_path(self) -> Path:
+        return self.user_home / ".local/state/lsfg-vk/lsfg-vk.log"
+
+    def _write_config_files(self, profile_data: Dict[str, Any], validate=None) -> None:
+        from .config_schema import ConfigurationManager
+
+        host = ConfigurationManager.generate_toml_content_multi_profile(profile_data)
+        flatpak = ConfigurationManager.generate_toml_content_multi_profile(
+            profile_data, layer_v21=False
+        )
+        if validate is not None:
+            validate(host)
+            if flatpak != host:
+                validate(flatpak)
+        self._write_file(self.config_file_path, host, 0o644)
+        self._write_file(self.flatpak_config_file_path, flatpak, 0o644)
 
     def _ensure_directories(self) -> None:
         for directory in (self.local_bin_dir, self.local_lib_dir, self.local_share_dir, self.config_dir):

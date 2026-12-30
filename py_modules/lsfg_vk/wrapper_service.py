@@ -7,7 +7,8 @@ import threading
 from typing import Any, Dict, Optional, Tuple
 
 from .base_service import BaseService
-from .constants import WRAPPER_FILENAME
+from .capabilities import gamescope_wsi_ready
+from .constants import WRAPPER_FILENAME, dxvk_frame_cap
 from .launchers import launch_options_managed
 
 
@@ -47,10 +48,11 @@ class WrapperService(BaseService):
 
     @classmethod
     def default_state(cls) -> Dict[str, Any]:
+        legacy = not gamescope_wsi_ready()
         return {
             "dxvkFrameRate": 0,
-            "disableGamescopeWsi": True,
-            "disableHdr": True,
+            "disableGamescopeWsi": legacy,
+            "disableHdr": legacy,
             "disableSteamdeckMode": False,
             "disableVkbasalt": False,
             "enableZink": False,
@@ -179,7 +181,7 @@ class WrapperService(BaseService):
             ])
         frame_rate = state["dxvkFrameRate"]
         if frame_rate > 0:
-            cap = f"dxvk.maxFrameRate = {frame_rate}"
+            cap = dxvk_frame_cap(frame_rate)
             lines.extend([
                 '    case "${DXVK_CONFIG-}" in',
                 f'      "{cap}"|*"; {cap}") ;;',

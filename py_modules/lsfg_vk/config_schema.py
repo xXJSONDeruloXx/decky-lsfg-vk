@@ -26,8 +26,22 @@ PROFILE_DEFAULTS: Dict[str, Any] = {
     "performance_mode": False,
     "override_present_mode": True,
     "preserve_swapchain_image_count": False,
+    "model": "default",
+    "color_space": "srgb",
+    "transfer_function": "srgb",
 }
-GLOBAL_DEFAULTS: Dict[str, Any] = {"dll": "", "no_fp16": False}
+GLOBAL_DEFAULTS: Dict[str, Any] = {"dll": "", "no_fp16": False, "debug_log": False}
+DEBUG_LOG_FILE = "~/.local/state/lsfg-vk/lsfg-vk.log"
+
+MODELS = ("default", "lsfg-4.0", "lsfg-3.1")
+COLOR_SPACES = ("srgb", "hdr10", "scrgb", "dcip3")
+TRANSFER_FUNCTIONS = ("srgb", "linear", "pq", "hlg", "scrgbnl", "dcip3")
+V21_PROFILE_KEYS = ("model", "color_space", "transfer_function")
+HDR_MODES = {
+    "off": ("srgb", "srgb"),
+    "hdr10": ("hdr10", "pq"),
+    "scrgb": ("scrgb", "linear"),
+}
 
 
 def _toml_value(value: Any) -> str:
@@ -68,6 +82,11 @@ class ConfigurationManager:
     def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
         result = {**PROFILE_DEFAULTS, **GLOBAL_DEFAULTS}
         result.update({key: value for key, value in config.items() if key in result})
+        hdr_mode = config.get("hdr_mode")
+        if hdr_mode not in (None, "", "custom"):
+            if hdr_mode not in HDR_MODES:
+                raise ValueError("hdr_mode must be one of: " + ", ".join(HDR_MODES))
+            result["color_space"], result["transfer_function"] = HDR_MODES[hdr_mode]
         result["active_in"] = _normalize_active_in(result["active_in"])
         result["pacing_mode"] = str(result["pacing_mode"]).lower()
         if result["pacing_mode"] != "vsync":
@@ -78,8 +97,17 @@ class ConfigurationManager:
         result["flow_scale"] = float(result["flow_scale"])
         if not 0.25 <= result["flow_scale"] <= 1.0:
             raise ValueError("flow_scale must be between 0.25 and 1.0")
+        for name, allowed in (
+            ("model", MODELS),
+            ("color_space", COLOR_SPACES),
+            ("transfer_function", TRANSFER_FUNCTIONS),
+        ):
+            result[name] = str(result[name] or PROFILE_DEFAULTS[name]).lower()
+            if result[name] not in allowed:
+                raise ValueError(f"{name} must be one of: " + ", ".join(allowed))
         for name in (
             "no_fp16",
+            "debug_log",
             "performance_mode",
             "override_present_mode",
             "preserve_swapchain_image_count",
@@ -89,12 +117,15 @@ class ConfigurationManager:
         return result
 
     @staticmethod
-    def generate_toml_content_multi_profile(profile_data: ProfileData) -> str:
+    def generate_toml_content_multi_profile(profile_data: ProfileData, layer_v21: bool = True) -> str:
         global_config = {**GLOBAL_DEFAULTS, **profile_data.get("global_config", {})}
         lines = ["version = 2", "", "[global]"]
         if global_config["dll"]:
             lines.append(f"dll = {_toml_value(global_config['dll'])}")
         lines.append(f"allow_fp16 = {_toml_value(not bool(global_config['no_fp16']))}")
+        if layer_v21 and global_config.get("debug_log"):
+            lines.append('log_level = "debug"')
+            lines.append(f"log_file = {_toml_value(DEBUG_LOG_FILE)}")
         profiles = sorted(profile_data["profiles"].items()) or [("", {})]
         for name, raw in profiles:
             config = ConfigurationManager.validate_config({**raw, **global_config})
@@ -109,6 +140,12 @@ class ConfigurationManager:
                 f"override_present_mode = {_toml_value(config['override_present_mode'])}",
                 f"preserve_swapchain_image_count = {_toml_value(config['preserve_swapchain_image_count'])}",
             ])
+            if layer_v21:
+                lines.extend(
+                    f"{key} = {_toml_value(config[key])}"
+                    for key in V21_PROFILE_KEYS
+                    if config[key] != PROFILE_DEFAULTS[key]
+                )
         return "\n".join(lines) + "\n"
 
     @staticmethod
@@ -121,6 +158,7 @@ class ConfigurationManager:
         global_config = {
             "dll": str(raw_global.get("dll", "") or ""),
             "no_fp16": not bool(raw_global.get("allow_fp16", True)),
+            "debug_log": raw_global.get("log_level") == "debug" and bool(raw_global.get("log_file")),
         }
         profiles: Dict[str, Dict[str, Any]] = {}
         for profile in data.get("profile", []):

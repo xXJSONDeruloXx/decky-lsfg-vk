@@ -3,7 +3,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 sys.modules.setdefault(
@@ -121,6 +121,9 @@ class FakeFlatpakService:
 
 class FlatpakProfileServiceTests(unittest.TestCase):
     def setUp(self):
+        gamescope = patch("lsfg_vk.flatpak_profile_service.gamescope_wsi_ready", return_value=False)
+        gamescope.start()
+        self.addCleanup(gamescope.stop)
         self.tempdir = tempfile.TemporaryDirectory()
         self.home = Path(self.tempdir.name) / "home" / "deck"
         self.home.mkdir(parents=True)
@@ -165,7 +168,10 @@ class FlatpakProfileServiceTests(unittest.TestCase):
         )
 
         self.assertTrue(result["success"])
-        self.assertIn("--env=DXVK_CONFIG=dxvk.maxFrameRate = 30", command)
+        self.assertIn(
+            "--env=DXVK_CONFIG=dxgi.maxFrameRate = 30; d3d9.maxFrameRate = 30; dxvk.maxFrameRate = 30",
+            command,
+        )
         self.assertNotIn("dxgi.syncInterval", " ".join(command))
         self.assertNotIn("--env=DXVK_HDR=0", command)
         self.assertIn("--env=MESA_LOADER_DRIVER_OVERRIDE=zink", command)

@@ -19,6 +19,9 @@ from lsfg_vk.wrapper_service import WrapperService
 
 class WrapperServiceTests(unittest.TestCase):
     def setUp(self):
+        gamescope = patch("lsfg_vk.wrapper_service.gamescope_wsi_ready", return_value=False)
+        gamescope.start()
+        self.addCleanup(gamescope.stop)
         self.tempdir = tempfile.TemporaryDirectory()
         self.home = Path(self.tempdir.name) / "home" / "deck"
         self.home.mkdir(parents=True)
@@ -100,7 +103,10 @@ class WrapperServiceTests(unittest.TestCase):
         self.assertEqual(values["__GLX_VENDOR_LIBRARY_NAME"], "mesa")
         self.assertEqual(values["MESA_LOADER_DRIVER_OVERRIDE"], "zink")
         self.assertEqual(values["GALLIUM_DRIVER"], "zink")
-        self.assertEqual(values["DXVK_CONFIG"], "dxgi.syncInterval = 0; dxvk.maxFrameRate = 30")
+        self.assertEqual(
+            values["DXVK_CONFIG"],
+            "dxgi.syncInterval = 0; dxgi.maxFrameRate = 30; d3d9.maxFrameRate = 30; dxvk.maxFrameRate = 30",
+        )
         self.assertEqual(values["MANGOHUD"], "1")
         self.assertNotIn("DXVK_FRAME_RATE", values)
         self.assertNotIn("ENABLE_VKBASALT", values)
@@ -153,7 +159,8 @@ class WrapperServiceTests(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 result = self._run(123, str(self.service.wrapper_path), "/usr/bin/env", env={"DXVK_CONFIG": prefix})
                 expected = f"{prefix}; " if prefix else ""
-                self.assertIn(f"DXVK_CONFIG={expected}dxvk.maxFrameRate = 30", result.stdout.splitlines())
+                cap = "dxgi.maxFrameRate = 30; d3d9.maxFrameRate = 30; dxvk.maxFrameRate = 30"
+                self.assertIn(f"DXVK_CONFIG={expected}{cap}", result.stdout.splitlines())
 
     def test_appid_fallback_and_unmatched_passthrough(self):
         self.service.set("123", self._state(disableGamescopeWsi=False, disableHdr=False))
