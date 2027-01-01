@@ -1,0 +1,122 @@
+"""Build a Decky test ZIP after pnpm build. Use Zig 0.13.0 for cross compilation."""
+from pathlib import Path
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+import zipfile
+from build_dsp import build
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+CACHE = Path(sys.argv[1]).resolve()
+CACHE.mkdir(parents=True, exist_ok=True)
+ZIG = os.getenv("ZIG", "zig")
+OUT = ROOT / "out" / "Decky.LSFG-VK.Hexagon.zip"
+OUT.parent.mkdir(exist_ok=True)
+
+
+def checkout(repo, tag, commit):
+    path = CACHE / repo.split("/")[-1]
+    if not path.exists():
+        subprocess.run(["git", "clone", "--depth", "1", "--branch", tag,
+                        f"https://github.com/{repo}", path], check=True)
+    if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip() != commit:
+        raise RuntimeError(f"Unexpected revision of {repo}")
+    subprocess.run(["git", "diff", "--exit-code", "HEAD"], cwd=path, check=True)
+    return path
+
+
+def download(url, name, digest):
+    path = CACHE / name
+    if not path.exists():
+        with urllib.request.urlopen(url, timeout=60) as response:
+            path.write_bytes(response.read())
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise RuntimeError(f"Checksum mismatch for {name}")
+    return path
+
+
+engine = checkout("daniel-h-0/lsfg-hexagon", "v0.2.2", "984b772a1bc525eb90775a46e47ee87dd926b3db")
+vulkan = checkout("KhronosGroup/Vulkan-Headers", "v1.3.290", "b379292b2ab6df5771ba9870d53cf8b2c9295daf")
+skel = build(ZIG, engine, CACHE)
+host = engine / "host"
+# v0.2.2 exposes the budget on engine_options, but not on local_config.
+# Apply the same 4 MiB cap as DroidDeck's NpuHost::shareVtcm, unconditionally.
+changes = {
+    # On Armada's FastRPC, NOMAP can report success but leave the DSP without
+    # a usable virtual address. Use the host's mmap + MAP_FD path for DMA-BUFs.
+    "lsfg_npu_engine.c": (
+        "} else {\n        rc = f->rpc->fastrpc_mmap(LSFG_NPU_RPC_CDSP, fd, NULL, 0, map_len, LSFG_NPU_FASTRPC_MAP_FD_NOMAP);",
+        "} else {\n        rc = -1; /* use the mapped path below */"),
+    "lsfg_npu_local.c": ("fo.corner = s->cur_corner;",
+                         "fo.threads = 4; fo.vtcm_bytes = LSFG_NPU_ENGINE_VTCM_NEED; fo.corner = s->cur_corner;"),
+    "lsfg_npu_rpc.c": ('void *lib = dlopen("libcdsprpc.so", RTLD_NOW);',
+                       'void *lib = dlopen("libcdsprpc.so", RTLD_NOW);\n'
+                       '    if (!lib) lib = dlopen("/usr/lib64/vela-npu/libcdsprpc.so", RTLD_NOW);\n'
+                       '    if (!lib) {\n'
+                       '        /* Steam Runtime 4 exposes Armada libraries under /run/host. */\n'
+                       '        dlopen("/run/host/usr/lib64/libyaml-0.so.2", RTLD_NOW | RTLD_LOCAL);\n'
+                       '        lib = dlopen("/run/host/usr/lib64/libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);\n'
+                       '        if (!lib) lib = dlopen("/run/host/usr/lib64/vela-npu/libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);\n'
+                       '    }'),
+}
+sources = []
+for src in sorted(host.glob("*.c")):
+    if src.name in changes:
+        old, new = changes[src.name]
+        text = src.read_text(encoding="utf8")
+        if text.count(old) != 1:
+            raise RuntimeError(f"Cannot patch {src.name}")
+        text = text.replace(old, new)
+        if src.name == "lsfg_npu_local.c":
+            text += "\nint decky_serving(void) { return atomic_load(&serving); }\n"
+        src = CACHE / src.name
+        src.write_text(text, encoding="utf8")
+    sources.append(src)
+
+flags = [ZIG, "cc", "-target", "aarch64-linux-gnu.2.31", "-O2", "-std=gnu11",
+         "-I", host, "-I", vulkan / "include", "-fvisibility=hidden", "-s",
+         "-lm", "-ldl", "-lpthread", HERE / "engine.c", HERE / "host.c", *sources]
+probe = CACHE / "probe"
+layer = CACHE / "libdecky_hexagon.so"
+subprocess.run([*flags, "-DPROBE", "-o", probe], check=True)
+# The upstream worker is process-lifetime, so the loader must never unload its code.
+subprocess.run([*flags, HERE / "layer.c", "-shared", "-fPIC", "-Wl,-z,nodelete", "-Wl,-z,defs",
+                "-o", layer], check=True)
+archives = [download(a["url"], a["name"], a["sha256hash"])
+            for a in json.loads((ROOT / "package.json").read_text())["remote_binary"]]
+
+with zipfile.ZipFile(OUT, "w", compression=zipfile.ZIP_DEFLATED) as z:
+    def add(path, name, mode=0o644):
+        item = zipfile.ZipInfo("Decky LSFG-VK/" + str(name).replace("\\", "/"))
+        item.create_system = 3
+        item.external_attr = (0o100000 | mode) << 16
+        data = path.read_bytes()
+        if path == ROOT / "package.json":
+            # Give Decky a distinct version for the experimental frontend bundle.
+            metadata = json.loads(data)
+            metadata["version"] += "-fit.11"
+            data = (json.dumps(metadata, indent=2) + "\n").encode()
+        if path.name == "launch":
+            data = data.replace(b"\r\n", b"\n")
+        z.writestr(item, data, compress_type=zipfile.ZIP_DEFLATED)
+
+    for name in ("main.py", "package.json", "plugin.json", "LICENSE", "dist/index.js"):
+        add(ROOT / name, name)
+    for folder in ("py_modules", "defaults", "dist/assets"):
+        for path in sorted((ROOT / folder).rglob("*")):
+            if path.is_file() and "__pycache__" not in path.parts:
+                add(path, path.relative_to(ROOT))
+    for archive in archives:
+        add(archive, "bin/" + archive.name)
+    for path in (probe, skel, layer, HERE / "layer.json", HERE / "launch"):
+        add(path, "bin/hexagon/" + path.name, 0o755 if path == probe else 0o644)
+    for path in HERE.iterdir():
+        if path.is_file():
+            add(path, "source/hexagon/" + path.name)
+    for name in subprocess.check_output(["git", "ls-files"], cwd=engine, text=True).splitlines():
+        add(engine / name, "source/lsfg-hexagon/" + name)
+print(OUT)

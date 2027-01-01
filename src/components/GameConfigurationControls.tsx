@@ -1,3 +1,6 @@
+import { useEffect, useState } from "react";
+import { useCapabilities } from "../hooks/useCapabilities";
+import { getWorkaroundState } from "../api/lsfgApi";
 import { ConfigurationData } from "../config/configSchema";
 import type { GameTarget } from "../hooks/useGameConfiguration";
 import { ConfigurationSection } from "./ConfigurationSection";
@@ -23,9 +26,26 @@ export function GameConfigurationControls({
   workaroundTarget,
   onRepairWorkaround,
 }: Props) {
+  const [npu, setNpu] = useState(false);
+  const arm64 = useCapabilities()?.hexagon_arm64 === true;
+  const appId = workaroundTarget?.appid;
+  // Now Playing hides the workarounds editor but uses the same per-game limit.
+  useEffect(() => {
+    if (!arm64 || showWorkarounds || !appId) return;
+    let current = true;
+    setNpu(false);
+    void getWorkaroundState(appId).then((result) => {
+      if (current) setNpu(Boolean(result.state?.useHexagon));
+    }).catch(() => {
+      if (current) setNpu(false);
+    });
+    return () => { current = false; };
+  }, [appId, arm64, showWorkarounds]);
+
   return (
     <>
       <FpsMultiplierControl
+        npu={Boolean(arm64 && workaroundTarget && npu)}
         config={config}
         onConfigChange={onConfigChange}
         autoFocus={autoFocusFpsMultiplier}
@@ -34,6 +54,7 @@ export function GameConfigurationControls({
       <ConfigurationSection config={config} onConfigChange={onConfigChange} />
       {showWorkarounds && workaroundTarget && (
         <WorkaroundsSection
+          onNpuChange={setNpu}
           appId={workaroundTarget.appid}
           nonSteam={workaroundTarget.nonSteam}
           onRepair={onRepairWorkaround}

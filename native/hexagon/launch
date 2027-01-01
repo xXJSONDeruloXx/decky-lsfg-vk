@@ -1,0 +1,67 @@
+#!/bin/sh
+# Launched as the Steam user, only for games which opted in.
+dir=$(dirname "$0")
+dll=${DECKY_FG_DLL:-$1}
+shift
+fallback() {
+    printf '[Decky Hexagon] %s\n' "$1" >&2
+    shift
+    exec "$@"
+}
+
+[ "$(uname -m)" = aarch64 ] || fallback "Requires native ARM64" "$@"
+cache="$HOME/.cache/decky-hexagon"
+(umask 077 && mkdir -p "$cache") || fallback "Cannot create cache" "$@"
+printf '%s\n' "Waiting for Vulkan layer" >"$cache/runtime.log"
+printf '%s\n' "Probe skipped" >"$cache/probe.log"
+case "${VELA_NPUFG:-0}:${VELA_FG:-0}" in
+    0:0) ;;
+    *) exec env DISABLE_LSFGVK=1 "$@" ;;
+esac
+# VELA_NPU (FSR) and VELA_NPUSR (Universal SR) are upscalers. At wrapper
+# entry this game hasn't opened either one yet, so avoid unrelated clients.
+if grep -Eq '"active_clients"[[:space:]]*:[[:space:]]*[1-9]' /run/vela-npu/diag/status.json 2>/dev/null; then
+    echo "Vela has priority. Keeping GPU frame generation." >"$cache/runtime.log"
+    exec "$@"
+fi
+[ -r "$dll" ] || dll="$HOME/.local/share/Steam/steamapps/common/Lossless Scaling/Lossless.dll"
+[ -r "$dll" ] || {
+    echo "Lossless.dll missing, keeping GPU settings" >"$cache/probe.log"
+    exec "$@"
+}
+for file in layer.json libdecky_hexagon.so libthorflow_skel.so probe; do
+    [ -r "$dir/$file" ] || fallback "Missing $file" "$@"
+done
+# Only expose DSP paths and the experimental layer to this game's child process.
+adsp="$dir;/usr/lib/rfsa/adsp;/run/host/usr/lib/rfsa/adsp;${ADSP_LIBRARY_PATH:-}"
+dsp="$dir;/usr/lib/rfsa/adsp;/run/host/usr/lib/rfsa/adsp;${DSP_LIBRARY_PATH:-}"
+probe="$dir/probe"
+if [ ! -x "$probe" ]; then
+    probe=/lib/ld-linux-aarch64.so.1
+fi
+run_probe() {
+    if [ "$probe" = "$dir/probe" ]; then
+        timeout 12 "$probe"
+    else
+        timeout 12 "$probe" "$dir/probe"
+    fi
+}
+if ! (
+    export ADSP_LIBRARY_PATH="$adsp" DSP_LIBRARY_PATH="$dsp"
+    export DECKY_FG_DIR="$dir" DECKY_FG_CACHE="$cache" DECKY_FG_DLL="$dll"
+    run_probe
+) >"$cache/probe.log" 2>&1; then
+    fallback "Probe failed, keeping GPU settings. See $cache/probe.log" "$@"
+fi
+export ADSP_LIBRARY_PATH="$adsp" DSP_LIBRARY_PATH="$dsp"
+export DECKY_FG_DIR="$dir" DECKY_FG_CACHE="$cache" DECKY_FG_DLL="$dll"
+export DISABLE_LSFGVK=1
+export VK_ADD_LAYER_PATH="$dir${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
+if [ -n "${VK_LAYER_PATH:-}" ]; then
+    export VK_LAYER_PATH="$dir:$VK_LAYER_PATH"
+fi
+export VK_INSTANCE_LAYERS="${VK_INSTANCE_LAYERS:+$VK_INSTANCE_LAYERS:}VK_LAYER_DECKY_hexagon"
+if [ "$probe" = "$dir/probe" ]; then
+    exec "$probe" --launch "$@"
+fi
+exec "$probe" "$dir/probe" --launch "$@"

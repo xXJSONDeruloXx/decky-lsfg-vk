@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.1.0",
+  "layer": {
+    "name": "VK_LAYER_DECKY_hexagon",
+    "type": "GLOBAL",
+    "library_path": "./libdecky_hexagon.so",
+    "api_version": "1.3.290",
+    "implementation_version": "1",
+    "description": "Decky Hexagon LSFG 3.1 per-frame VTCM"
+  }
+}

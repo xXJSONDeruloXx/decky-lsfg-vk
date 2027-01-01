@@ -1,0 +1,6 @@
+{
+  "CONFIG_HEXAGON_LIMIT": "NPU 补帧倍率上限",
+  "CONFIG_HEXAGON": "NPU 辅助补帧",
+  "CONFIG_HEXAGON_DESC": "适配高通骁龙 Hexagon v73 及兼容架构（如骁龙 8 Gen 2、8 Gen 3、8 Elite），需系统支持 FastRPC。LSFG 3.1 仅支持 SDR，最高 1080p、4 倍补帧。负载过高时自动降低倍率。请勿同时开启其他插帧功能。切换此开关后需重启游戏。",
+  "CONFIG_HEXAGON_MISSING": "此安装包缺少 Hexagon 运行库。"
+}

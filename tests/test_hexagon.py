@@ -1,0 +1,72 @@
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import Mock, patch
+
+sys.modules.setdefault("decky", types.SimpleNamespace(DECKY_USER_HOME="/home/deck", logger=Mock()))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "py_modules"))
+from lsfg_vk.wrapper_service import WrapperService
+
+
+class HexagonTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("lsfg_vk.wrapper_service.gamescope_wsi_ready", return_value=True))
+
+    def test_imported_arm_profile_on_x86(self):
+        service = WrapperService()
+        state = service.default_state()
+        with patch("lsfg_vk.wrapper_service.host_is_aarch64", return_value=False):
+            self.assertEqual(service._state_lines(state), service._state_lines(dict(state, useHexagon=True)))
+
+    @patch("lsfg_vk.wrapper_service.host_is_aarch64", return_value=True)
+    def test_optional_flag_scoped_to_one_game(self, _arm64):
+        service = WrapperService()
+        defaults = service.default_state()
+        original = service._state_lines(defaults)
+        self.assertNotIn("hexagon", "\n".join(original))
+        self.assertEqual(original, service._state_lines(dict(defaults, useHexagon=False)))
+        with self.assertRaises(ValueError):
+            service._validate_state(dict(defaults, useHexagon="1"))
+        with patch("lsfg_vk.wrapper_service.SteamService._lossless_scaling_path", return_value=None):
+            state = service._validate_state(dict(defaults, useHexagon=True, dxvkFrameRate=30))
+            wrapper = service._render_wrapper({"apps": {"1": {"state": defaults}, "2": {"state": state}}})
+        self.assertNotIn("hexagon", wrapper.split("  2)")[0])
+        self.assertLess(wrapper.index("export DXVK_CONFIG"), wrapper.index("exec /bin/sh"))
+
+    def test_steam_launch(self):
+        shell = "C:/Program Files/Git/bin/sh.exe" if os.name == "nt" else "/bin/sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name in ("Lossless.dll", "libdecky_hexagon.so", "libthorflow_skel.so", "layer.json"):
+                (folder / name).touch()
+            shutil.copyfile(ROOT / "native/hexagon/launch", folder / "launch")
+            probe = 'if [ "$1" = --launch ]; then shift; exec "$@"; fi; exit "$PROBE_RESULT"'
+            for name, cmd in (("uname", "echo aarch64"), ("grep", "exit 1"), ("probe", probe)):
+                script = folder / name
+                script.write_bytes(("#!/bin/sh\n" + cmd + "\n").encode())
+                script.chmod(0o755)
+            for result, fg, sr, fsr, expected in [
+                ("0", "0", "0", "0", "1|Vela:VK_LAYER_DECKY_hexagon|0|keep this"),
+                ("1", "0", "0", "0", "|Vela|0|keep this"),
+                ("0", "0", "1", "0", "1|Vela:VK_LAYER_DECKY_hexagon|1|keep this"),
+                ("0", "0", "1", "1", "1|Vela:VK_LAYER_DECKY_hexagon|1|keep this"),
+                ("0", "0", "0", "1", "1|Vela:VK_LAYER_DECKY_hexagon|0|keep this"),
+                ("0", "1", "1", "1", "1|Vela|1|keep this"),
+            ]:
+                with self.subTest(result=result, fg=fg, sr=sr, fsr=fsr):
+                    command = """
+                    export PATH="$PWD:/usr/bin:/bin" HOME="$PWD" VK_INSTANCE_LAYERS=Vela
+                    unset DISABLE_LSFGVK DECKY_FG_DLL
+                    /bin/sh ./launch "$PWD/Lossless.dll" /bin/sh -c 'echo "$DISABLE_LSFGVK|$VK_INSTANCE_LAYERS|$VELA_NPUSR|$1"' game 'keep this'
+                    """
+                    output = subprocess.run([shell, "-c", command], cwd=tmp,
+                                            env=dict(os.environ, PROBE_RESULT=result, VELA_NPUFG=fg, VELA_FG="0",
+                                                     VELA_NPUSR=sr, VELA_NPU=fsr, VELA_NPUSR_MODEL="off"),
+                                            capture_output=True, text=True, check=True)
+                    self.assertEqual(output.stdout.strip(), expected, output.stderr)

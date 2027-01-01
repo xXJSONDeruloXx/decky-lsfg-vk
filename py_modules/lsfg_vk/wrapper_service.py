@@ -4,15 +4,18 @@ import json
 import re
 import shlex
 import threading
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from .base_service import BaseService
-from .capabilities import gamescope_wsi_ready
+from .capabilities import gamescope_wsi_ready, host_is_aarch64
 from .constants import WRAPPER_FILENAME, dxvk_frame_cap
 from .launchers import launch_options_managed
+from .steam_service import SteamService
 
 
 class WrapperService(BaseService):
+    HEXAGON_DIR = Path(__file__).resolve().parents[2] / "bin" / "hexagon"
     LEGACY_FORMAT_VERSION = 1
     FORMAT_VERSION = 2
     LEGACY_MARKER = "# lsfg-vk-wrapper-format: 1"
@@ -73,6 +76,11 @@ class WrapperService(BaseService):
         if missing:
             raise ValueError("Workaround state is missing: " + ", ".join(missing))
         state = {field: raw[field] for field in cls.STATE_FIELDS}
+        # Optional for existing format-2 sidecars and older frontends.
+        if "useHexagon" in raw:
+            if type(raw["useHexagon"]) is not bool:
+                raise ValueError("useHexagon must be a boolean")
+            state["useHexagon"] = raw["useHexagon"]
         frame_rate = state["dxvkFrameRate"]
         if isinstance(frame_rate, bool) or not isinstance(frame_rate, int) or not 0 <= frame_rate <= 60:
             raise ValueError("Base FPS Cap must be an integer from 0 to 60")
@@ -189,6 +197,15 @@ class WrapperService(BaseService):
                 f'      *) DXVK_CONFIG="${{DXVK_CONFIG}}; {cap}" ;;',
                 "    esac",
                 "    export DXVK_CONFIG",
+            ])
+        if state.get("useHexagon") and host_is_aarch64():
+            launch = self._shell(str(self.HEXAGON_DIR / "launch"))
+            folder = SteamService()._lossless_scaling_path()
+            dll = self._shell(str(folder / "Lossless.dll") if folder else "")
+            lines.extend([
+                f'    if [ -r {launch} ]; then',
+                f'      exec /bin/sh {launch} {dll} "$@"',
+                '    fi',
             ])
         return lines
 

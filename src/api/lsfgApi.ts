@@ -57,6 +57,7 @@ export interface WorkaroundState {
   disableSteamdeckMode: boolean;
   disableVkbasalt: boolean;
   enableZink: boolean;
+  useHexagon?: boolean;
 }
 
 export interface WorkaroundStateResult extends ApiResult {
@@ -183,6 +184,8 @@ export const setWorkaroundState = callable<[
 export const removeWorkaroundState = callable<[string], WorkaroundStateResult>("remove_workaround_state");
 export const getWorkaroundApps = callable<[], WorkaroundAppsResult>("get_workaround_apps");
 export interface Capabilities extends ApiResult {
+  hexagon_arm64?: boolean;
+  hexagon_bundled?: boolean;
   gamescope_version?: string | null;
   gamescope_wsi_ready?: boolean;
   default_workaround_state?: WorkaroundState;
