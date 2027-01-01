@@ -9,6 +9,7 @@ from .configuration import ConfigurationService
 from .flatpak_profile_service import FlatpakProfileService
 from .flatpak_service import FlatpakService
 from .installation import InstallationService
+from .hexagon_status import read_hexagon_status
 from .launchers import launch_options_managed
 from .runtime_service import RuntimeService
 from .steam_service import SteamService
@@ -90,6 +91,9 @@ class Plugin:
 
     async def get_workaround_state(self, appid: str):
         return self.wrapper_service.get(appid)
+
+    async def get_hexagon_status(self, appid: str):
+        return read_hexagon_status(self.wrapper_service.user_home, appid)
 
     async def get_capabilities(self):
         try:

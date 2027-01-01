@@ -2,7 +2,11 @@
 
 The optional Vulkan layer uses the Tier 2 pipeline in [lsfg-hexagon v0.2.2](https://github.com/daniel-h-0/lsfg-hexagon/tree/v0.2.2). The game sends DMA-BUFs to a helper running as the Steam user outside the Steam runtime. The helper needs FastRPC access, Hexagon v73-compatible HVX, 8 MiB of total VTCM and 4 MiB free. The DSP releases its 4 MiB allocation after each call. No firmware or system service changes are required by the plugin.
 
-## Build and install
+## Installation
+
+Install the GitHub release ZIP for the bundled runtime. The release workflow appends the ARM64 helper, Vulkan layer, DSP library and corresponding sources to the Decky CLI output. A plain Decky CLI build skips this step. FastRPC and the game assets remain external.
+
+## Local test build
 
 Use Python 3.12, Git and Zig 0.13.0. Set `ZIG` to the compiler path if needed. From the repository root run
 
@@ -17,6 +21,8 @@ Install `out/Decky.LSFG-VK.Hexagon.zip` through Decky Developer mode. The native
 ## Runtime behavior
 
 Enable the per-game switch and restart the game. Try 720p SDR at 2x first. The layer presents the first image immediately and then buffers one original frame to keep intermediate frames in order. This adds about one source frame of latency. Late results are discarded. The multiplier can be changed while playing. Turn the switch off and restart to return to the GPU backend.
+
+The compact NPU indicator shows source and submitted FPS for the selected game. It turns green only when a recent sample includes interpolated frames. A down arrow means the active multiplier is below the requested value. Submitted FPS can differ from the display refresh rate. The layer updates a per-game snapshot in `~/.cache/decky-hexagon/` about once per second. The panel ignores samples older than three seconds.
 
 A failed preflight check keeps the GPU path. If the DSP fails during play, the layer passes through original frames while retrying. See `~/.cache/decky-hexagon/probe.log` and `runtime.log`. The submitted frame rate measures Vulkan submissions, not physical display refresh.
 

@@ -8,6 +8,8 @@
 #include <string.h>
 #include <time.h>
 #include <stdbool.h>
+#include <fcntl.h>
+#include <unistd.h>
 #ifndef VK_EXT_present_timing
 typedef VkFlags VkPresentStageFlagsEXT;
 typedef struct {
@@ -232,7 +234,51 @@ static struct {
     unsigned presented;
     unsigned unavailable;
     int warned_queue;
+    uint64_t sample_start;
+    unsigned sample_input, sample_generated;
+    const char *sample_state;
 } ctx;
+
+// Sample only completed presents on the selected game swapchain. One small
+// atomic snapshot per second, independently of the debug log and other apps.
+static void publish_status(const char *state, uint64_t now, double seconds) {
+    const char *app = getenv("SteamAppId"), *cache = getenv("DECKY_FG_CACHE");
+    if (!cache || !app || !*app || strlen(app)>20 || strspn(app,"0123456789")!=strlen(app)) return;
+    int dir = open(cache, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0) return;
+    char file[64], tmp[96];
+    snprintf(file,sizeof file,"status-%s.json",app);
+    snprintf(tmp,sizeof tmp,".%s.%d",file,(int)getpid());
+    int fd = openat(dir,tmp,O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
+    if (fd>=0) {
+        const char *model = "3.1";
+        int written=dprintf(fd,"{\"state\":\"%s\",\"model\":\"%s\",\"pid\":%d,\"time_ns\":%llu,"
+            "\"target\":%d,\"rate\":%d,\"inputs\":%u,\"generated\":%u,\"elapsed_ms\":%u}\n",
+            state,model,(int)getpid(),(unsigned long long)now,ctx.target,ctx.rate,
+            ctx.sample_input,ctx.sample_generated,(unsigned)(seconds*1000));
+        if (close(fd) || written<=0 || renameat(dir,tmp,dir,file)) unlinkat(dir,tmp,0);
+    }
+    close(dir);
+}
+
+static void sample_present(unsigned sent) {
+    uint64_t now=now_ns();
+    const char *state=ctx.target<2 ? "off" : !ctx.running ? "waiting" :
+        !ctx.connected ? "starting" : "ready";
+    if (!ctx.sample_state || strcmp(ctx.sample_state,state) || now-ctx.sample_start>2500000000ULL) {
+        ctx.sample_state=state;
+        ctx.sample_start=now;
+        ctx.sample_input=ctx.sample_generated=0;
+        publish_status(state,now,0);
+        return;
+    }
+    ++ctx.sample_input;
+    ctx.sample_generated+=sent;
+    if (now-ctx.sample_start<1000000000ULL) return;
+    publish_status(ctx.sample_generated ? "active" : state,now,(now-ctx.sample_start)/1e9);
+    ctx.sample_start=now;
+    ctx.sample_input=ctx.sample_generated=0;
+}
 
 static VkResult finish_copy(Device *d) {
     if (!ctx.pending) return VK_SUCCESS;
@@ -245,6 +291,7 @@ static VkResult finish_copy(Device *d) {
 static void release(void) {
     Device *d = ctx.owner;
     if (!d) return;
+    if (ctx.sample_state) publish_status("idle",now_ns(),0);
     finish_copy(d);
     fg_async_stop();
     fg_close();
@@ -502,6 +549,7 @@ static void mark_frame(Batch *batch, VkPresentInfoKHR *frame, const LSFGVKPresen
 
 static void set_rate(int rate, const char *reason, uint64_t now) {
     ctx.rate = rate;
+    ctx.sample_state = NULL;
     ctx.pressure = ctx.healthy = 0;
     ctx.raise_at = now + 10000000000ULL;
     char line[144];
@@ -670,6 +718,7 @@ static VkResult QueuePresentKHR(VkQueue q, const VkPresentInfoKHR *info) {
     VkResult r = VK_SUCCESS;
     pthread_mutex_lock(&render);
     Batch metadata = {0};
+    int tracked = 0;
     const LSFGVKPresentQuery *query = find_info(info->pNext, LSFGVK_STRUCTURE_TYPE_PRESENT_QUERY);
     uint32_t *count = query && query->presentCount && info->swapchainCount == 1 ? query->pPresents : NULL;
     if (count) *count = 1;
@@ -684,6 +733,7 @@ static VkResult QueuePresentKHR(VkQueue q, const VkPresentInfoKHR *info) {
             pthread_mutex_unlock(&render);
             return VK(d, QueuePresentKHR)(q, &real);
         }
+        tracked = 1;
         ctx.queue = q;
         int ready = active();
         if (ready > 0) {
@@ -705,12 +755,13 @@ static VkResult QueuePresentKHR(VkQueue q, const VkPresentInfoKHR *info) {
         return r;
     }
     r = VK(d, QueuePresentKHR)(q, &real);
-    if (metadata.sent && r >= 0) {
-        if (count) *count = 1 + metadata.sent;
+    if (tracked && r >= 0) {
+        if (metadata.sent && count) *count = 1 + metadata.sent;
         pthread_mutex_lock(&render);
         if (ctx.owner == d && ctx.chain == info->pSwapchains[0]) {
+            sample_present(metadata.sent);
             ctx.presented += metadata.sent;
-            if (ctx.presented <= 12 || ctx.presented % 100 < metadata.sent) {
+            if (metadata.sent && (ctx.presented <= 12 || ctx.presented % 100 < metadata.sent)) {
                 char line[160];
                 snprintf(line, sizeof line, "presented %u interpolated frames; last batch %ux, target %dx, missed=%u",
                          ctx.presented, metadata.sent + 1, ctx.target, ctx.missed);

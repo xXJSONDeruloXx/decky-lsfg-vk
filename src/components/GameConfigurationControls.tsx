@@ -4,6 +4,7 @@ import { getWorkaroundState } from "../api/lsfgApi";
 import { ConfigurationData } from "../config/configSchema";
 import type { GameTarget } from "../hooks/useGameConfiguration";
 import { ConfigurationSection } from "./ConfigurationSection";
+import { HexagonStatusPanel } from "./HexagonStatusPanel";
 import { FpsMultiplierControl } from "./FpsMultiplierControl";
 import { WorkaroundsSection } from "./WorkaroundsSection";
 
@@ -44,6 +45,9 @@ export function GameConfigurationControls({
 
   return (
     <>
+      {arm64 && appId && (npu || !showWorkarounds) && (
+        <HexagonStatusPanel key={appId} appId={appId} enabled={npu} />
+      )}
       <FpsMultiplierControl
         npu={Boolean(arm64 && workaroundTarget && npu)}
         config={config}

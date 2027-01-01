@@ -1,20 +1,30 @@
-"""Build a Decky test ZIP after pnpm build. Use Zig 0.13.0 for cross compilation."""
+"""Bundle Hexagon into a Decky CLI release or build a local test ZIP with Zig 0.13.0."""
+import argparse
 from pathlib import Path
 import hashlib
 import json
 import os
 import subprocess
-import sys
 import urllib.request
 import zipfile
 from build_dsp import build
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-CACHE = Path(sys.argv[1]).resolve()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("cache", type=Path)
+parser.add_argument("--bundle", type=Path, help="Add the runtime to an existing Decky CLI ZIP")
+args = parser.parse_args()
+CACHE = args.cache.resolve()
 CACHE.mkdir(parents=True, exist_ok=True)
 ZIG = os.getenv("ZIG", "zig")
-OUT = ROOT / "out" / "Decky.LSFG-VK.Hexagon.zip"
+OUT = args.bundle or ROOT / "out" / "Decky.LSFG-VK.Hexagon.zip"
+if args.bundle:
+    with zipfile.ZipFile(OUT) as archive:
+        if archive.read("Decky LSFG-VK/package.json") != (ROOT / "package.json").read_bytes():
+            raise ValueError("Decky archive does not match this checkout")
+        if any(name.startswith("Decky LSFG-VK/bin/hexagon/") for name in archive.namelist()):
+            raise ValueError("Archive already includes Hexagon")
 OUT.parent.mkdir(exist_ok=True)
 
 
@@ -86,10 +96,14 @@ subprocess.run([*flags, "-DPROBE", "-o", probe], check=True)
 # The upstream worker is process-lifetime, so the loader must never unload its code.
 subprocess.run([*flags, HERE / "layer.c", "-shared", "-fPIC", "-Wl,-z,nodelete", "-Wl,-z,defs",
                 "-o", layer], check=True)
-archives = [download(a["url"], a["name"], a["sha256hash"])
-            for a in json.loads((ROOT / "package.json").read_text())["remote_binary"]]
+# Little-endian ELF e_machine values for EM_AARCH64 and EM_HEXAGON.
+for binary, machine in ((probe, 183), (layer, 183), (skel, 164)):
+    with binary.open("rb") as f:
+        header = f.read(20)
+    if header[:4] != b"\x7fELF" or int.from_bytes(header[18:20], "little") != machine:
+        raise RuntimeError(f"Unexpected architecture for {binary.name}")
 
-with zipfile.ZipFile(OUT, "w", compression=zipfile.ZIP_DEFLATED) as z:
+with zipfile.ZipFile(OUT, "a" if args.bundle else "w", compression=zipfile.ZIP_DEFLATED) as z:
     def add(path, name, mode=0o644):
         item = zipfile.ZipInfo("Decky LSFG-VK/" + str(name).replace("\\", "/"))
         item.create_system = 3
@@ -98,20 +112,22 @@ with zipfile.ZipFile(OUT, "w", compression=zipfile.ZIP_DEFLATED) as z:
         if path == ROOT / "package.json":
             # Give Decky a distinct version for the experimental frontend bundle.
             metadata = json.loads(data)
-            metadata["version"] += "-fit.11"
+            metadata["version"] += "-fit.15"
             data = (json.dumps(metadata, indent=2) + "\n").encode()
         if path.name == "launch":
             data = data.replace(b"\r\n", b"\n")
         z.writestr(item, data, compress_type=zipfile.ZIP_DEFLATED)
 
-    for name in ("main.py", "package.json", "plugin.json", "LICENSE", "dist/index.js"):
-        add(ROOT / name, name)
-    for folder in ("py_modules", "defaults", "dist/assets"):
-        for path in sorted((ROOT / folder).rglob("*")):
-            if path.is_file() and "__pycache__" not in path.parts:
-                add(path, path.relative_to(ROOT))
-    for archive in archives:
-        add(archive, "bin/" + archive.name)
+    if not args.bundle:
+        for name in ("main.py", "package.json", "plugin.json", "LICENSE", "dist/index.js"):
+            add(ROOT / name, name)
+        for folder in ("py_modules", "defaults", "dist/assets"):
+            for path in sorted((ROOT / folder).rglob("*")):
+                if path.is_file() and "__pycache__" not in path.parts:
+                    add(path, path.relative_to(ROOT))
+        for entry in json.loads((ROOT / "package.json").read_text(encoding="utf8"))["remote_binary"]:
+            archive = download(entry["url"], entry["name"], entry["sha256hash"])
+            add(archive, "bin/" + archive.name)
     for path in (probe, skel, layer, HERE / "layer.json", HERE / "launch"):
         add(path, "bin/hexagon/" + path.name, 0o755 if path == probe else 0o644)
     for path in HERE.iterdir():

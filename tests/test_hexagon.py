@@ -70,3 +70,40 @@ class HexagonTests(unittest.TestCase):
                                                      VELA_NPUSR=sr, VELA_NPU=fsr, VELA_NPUSR_MODEL="off"),
                                             capture_output=True, text=True, check=True)
                     self.assertEqual(output.stdout.strip(), expected, output.stderr)
+
+
+class StatusTests(unittest.TestCase):
+    def setUp(self):
+        from lsfg_vk.hexagon_status import read_hexagon_status
+        import time
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.home / ".cache/decky-hexagon/status-123.json"
+        self.path.parent.mkdir(parents=True)
+        self.read = lambda appid="123": read_hexagon_status(self.home, appid)
+        self.sample = dict(state="active", model="3.1", time_ns=time.monotonic_ns(),
+                           inputs=30, generated=25, elapsed_ms=1000, target=4, rate=2)
+
+    def save(self, **changes):
+        import json
+        self.path.write_text(json.dumps(dict(self.sample, **changes)))
+
+    def test_only_recent_submitted_frames_count(self):
+        self.save()
+        self.assertEqual(self.read(), dict(state="active", model="3.1", rate=2, target=4,
+                                            source=30, generated=25, submitted=55))
+        self.assertEqual(self.read("12"), {"state": "idle"})
+        self.assertEqual(self.read("../123"), {"state": "idle"})
+        for change in (dict(model="4"), dict(generated=0), dict(time_ns=0), dict(time_ns=10**25),
+                       dict(generated=91), dict(elapsed_ms=0), dict(state="idle")):
+            self.save(**change)
+            self.assertEqual(self.read(), {"state": "idle"})
+
+    def test_inactive_states(self):
+        self.assertEqual(self.read(), {"state": "idle"})
+        self.path.write_text("{")
+        self.assertEqual(self.read(), {"state": "idle"})
+        for state in ("off", "waiting", "starting"):
+            self.save(state=state, model="3.1")
+            self.assertEqual(self.read(), {"state": state, "model": "3.1"})
+        self.save(state="ready", generated=0)
+        self.assertEqual(self.read()["submitted"], 30)

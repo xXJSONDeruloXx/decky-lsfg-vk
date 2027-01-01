@@ -50,6 +50,18 @@ export interface GlobalConfig {
   debug_log?: boolean;
 }
 
+export interface HexagonStatus {
+  state: "idle" | "active" | "ready" | "off" | "starting" | "waiting";
+  model?: "3.1";
+  rate?: number;
+  target?: number;
+  source?: number;
+  submitted?: number;
+  generated?: number;
+}
+
+export const getHexagonStatus = callable<[string], HexagonStatus>("get_hexagon_status");
+
 export interface WorkaroundState {
   dxvkFrameRate: number;
   disableGamescopeWsi: boolean;
