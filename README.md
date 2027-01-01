@@ -44,9 +44,9 @@ Decky LSFG-VK is a Decky plugin that streamlines the installation of **lsfg-vk**
 
 ### Optional Hexagon frame generation (ARM64)
 
-On compatible Snapdragon handhelds, enable **NPU-assisted frame generation** under a game's **Workarounds** and restart the game. The multiplier sets an upper limit of 2x, 3x or 4x. The plugin lowers it when frames miss their deadlines. Disable any other frame generation feature first.
+On compatible Snapdragon handhelds, enable **NPU-assisted frame generation** under a game's **Workarounds** and restart the game. Choose 2x, 3x or 4x. Auto-adjust multiplier lowers it if fewer than 70% of requested intermediate frames are submitted over three seconds. Turn it off to keep a fixed multiplier and skip late frames. Disable any other frame generation feature first.
 
-The GitHub release ZIP includes the [Hexagon runtime](native/hexagon/README.md). This experimental backend requires system FastRPC access and your own LSFG 3.1-compatible `Lossless.dll`. It supports SDR up to 1920×1080 in native Steam profiles. Flatpak profiles continue to use lsfg-vk.
+The GitHub release ZIP includes the [Hexagon runtime](native/hexagon/README.md). This experimental backend requires system FastRPC access and your own Lossless Scaling DLLs for the selected mode. It supports SDR up to 1920×1080 in native Steam profiles. Flatpak profiles continue to use lsfg-vk.
 
 ## Feedback and Support
 

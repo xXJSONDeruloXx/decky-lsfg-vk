@@ -51,6 +51,24 @@ class HexagonTests(unittest.TestCase):
                 script = folder / name
                 script.write_bytes(("#!/bin/sh\n" + cmd + "\n").encode())
                 script.chmod(0o755)
+            hybrid = folder / "hybrid"
+            hybrid.mkdir()
+            for name in ("probe", "libdecky_hexagon.so", "libthorflow_skel.so", "layer.json"):
+                shutil.copy(folder / name, hybrid / name)
+            (folder / "lsfg-vk.dll").touch()
+            (folder / "profile").write_text(
+                '[[profile]]\nactive_in = ["123"]\n# decky: hexagon_mode = "hybrid4"\n'
+                '[[profile]]\nactive_in = ["12"]\n# decky: hexagon_mode = "hybrid31"\n'
+            )
+            for app, model, result in [("123", "4", "0"), ("12", "3.1", "0"), ("1", "", "0"), ("123", "", "1")]:
+                command = """
+                export PATH="$PWD:/usr/bin:/bin" HOME="$PWD" LSFGVK_CONFIG="$PWD/profile"
+                unset DECKY_FG_DLL DECKY_FG_MODEL DISABLE_LSFGVK
+                /bin/sh ./launch "$PWD/Lossless.dll" /bin/sh -c 'if [ "$DISABLE_LSFGVK" = 1 ]; then echo "$DECKY_FG_MODEL"; fi'
+                """
+                output = subprocess.run([shell, "-c", command], cwd=tmp, capture_output=True, text=True,
+                                        env=dict(os.environ, SteamAppId=app, PROBE_RESULT=result), check=True)
+                self.assertEqual(output.stdout.strip(), model, output.stderr)
             for result, fg, sr, fsr, expected in [
                 ("0", "0", "0", "0", "1|Vela:VK_LAYER_DECKY_hexagon|0|keep this"),
                 ("1", "0", "0", "0", "|Vela|0|keep this"),
@@ -93,7 +111,9 @@ class StatusTests(unittest.TestCase):
                                             source=30, generated=25, submitted=55))
         self.assertEqual(self.read("12"), {"state": "idle"})
         self.assertEqual(self.read("../123"), {"state": "idle"})
-        for change in (dict(model="4"), dict(generated=0), dict(time_ns=0), dict(time_ns=10**25),
+        self.save(model="4")
+        self.assertEqual(self.read()["model"], "4")
+        for change in (dict(model="5"), dict(generated=0), dict(time_ns=0), dict(time_ns=10**25),
                        dict(generated=91), dict(elapsed_ms=0), dict(state="idle")):
             self.save(**change)
             self.assertEqual(self.read(), {"state": "idle"})

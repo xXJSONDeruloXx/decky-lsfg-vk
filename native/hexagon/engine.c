@@ -12,6 +12,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <pthread.h>
+#include <stdatomic.h>
 
 static lsfg_npu_local_config config;
 static int host_service;
@@ -45,6 +46,9 @@ static int configure(void) {
     config.dsp_dir = NULL;
     // Keep the engine's automatic power policy and allow sleep between calls.
     config.allow_sleep = 1;
+#ifdef DECKY_HYBRID
+    config.matrix_unit = 0;
+#endif
     config.log = report;
     return config.dll_path && config.params_dir && getenv("DECKY_FG_DIR");
 }
@@ -82,26 +86,45 @@ int main(int argc, char **argv) {
         report(NULL, "Insufficient VTCM for shared mode");
         return 4;
     }
-    if (!lsfg_npu_local_check_dll(&config, why, sizeof why)) {
+    int valid;
+#ifdef DECKY_HYBRID
+    int is4 = getenv("DECKY_FG_MODEL") && !strcmp(getenv("DECKY_FG_MODEL"), "4");
+    int check_shader(int);
+    if (!check_shader(is4)) {
+        report(NULL, "Missing or incompatible lsfg-vk.dll generator");
+        return 3;
+    }
+    valid = is4 ? lsfg_npu_local_check_dll_l4(&config, why, sizeof why) :
+                  lsfg_npu_local_check_dll(&config, why, sizeof why);
+#else
+    valid = lsfg_npu_local_check_dll(&config, why, sizeof why);
+#endif
+    if (!valid) {
         report(NULL, why);
         return 3;
     }
-    report(NULL, "DSP and LSFG 3.1 DLL probe passed");
+    report(NULL, "DSP and LSFG DLL probe passed");
     return 0;
 }
 #else
+#ifdef DECKY_HYBRID
+#include "hybrid/client.h"
+#else
 // One pipe per process. Its upstream worker lives until process exit.
-// The layer serializes all calls and joins each job before reusing buffers.
+// The layer keeps the borrowed staging slots valid through job completion.
 static lsfg_npu_pipe *worker;
 lsfg_npu *host_open(void *ctx, uint32_t w, uint32_t h);
 static lsfg_npu_t2_buf frames[2 + LSFG_NPU_GENS];
 static uint64_t seq;
 static struct timespec started;
 static lsfg_npu_xfer flow;
+// The Tier 2 connection describes motion estimation only. All DMA buffers,
+// including generated frames, use the original swapchain dimensions.
+static unsigned image_w, image_h;
 
 static int acquire(void *ctx, uint32_t w, uint32_t h, int want, lsfg_npu_t2_buf *out) {
     (void)ctx;
-    if (want < 1 || want > LSFG_NPU_GENS || w != flow.w[0] || h != flow.h[0]) return 0;
+    if (want < 1 || want > LSFG_NPU_GENS || w != image_w || h != image_h) return 0;
     for (int i = 0; i < want; ++i) out[i] = frames[2+i];
     return want;
 }
@@ -119,7 +142,7 @@ void fg_close(void) {
     seq = 0;
 }
 
-int fg_open(unsigned w, unsigned h) {
+int fg_open(unsigned w, unsigned h, unsigned fw, unsigned fh) {
     if (frames[0].handle) fg_close();
     if (!worker) {
         if (!getenv("DECKY_FG_SOCKET")) return 0;
@@ -131,12 +154,17 @@ int fg_open(unsigned w, unsigned h) {
         lsfg_npu_pipe_t2_set_cb(worker, &cb);
     }
     if (!lsfg_npu_pipe_start(worker)) return 0;
-    fg_log("Starting Tier 2 via host, 4 MiB VTCM cap, 4 DSP workers");
+    char details[144];
+    snprintf(details, sizeof details, "Starting Tier 2 via host, image %ux%u, flow %ux%u, 4 MiB VTCM cap, 4 DSP workers",
+             w, h, fw, fh);
+    fg_log(details);
     clock_gettime(CLOCK_MONOTONIC, &started);
-    flow.w[0] = w;
-    flow.h[0] = h;
-    flow.ow = (w + 3) / 4;
-    flow.oh = (h + 3) / 4;
+    image_w = w;
+    image_h = h;
+    flow.w[0] = fw;
+    flow.h[0] = fh;
+    flow.ow = (fw + 3) / 4;
+    flow.oh = (fh + 3) / 4;
     unsigned stride = (w * 4 + 127) & ~127u;
     unsigned size = (stride * h + 4095) & ~4095u;
     int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
@@ -165,20 +193,23 @@ int fg_ready(void) {
 }
 
 static void pixels(unsigned char *dst, unsigned ds, const unsigned char *src, unsigned ss, int bgra) {
-    for (unsigned y = 0; y < flow.h[0]; ++y, dst += ds, src += ss) {
-        if (!bgra) memcpy(dst, src, flow.w[0] * 4);
+    if (!bgra && ds == image_w * 4 && ss == ds) {
+        memcpy(dst, src, (size_t)ds * image_h);
+        return;
+    }
+    for (unsigned y = 0; y < image_h; ++y, dst += ds, src += ss) {
+        if (!bgra) memcpy(dst, src, image_w * 4);
         else {
             // DMA buffers can be uncached. Read and write a full cache line at
             // a time, avoiding alternating scalar loads and stores.
             unsigned i = 0;
-            for (; i + 64 <= flow.w[0] * 4; i += 64) {
-                uint8x16x4_t block = vld4q_u8(src + i);
-                uint8x16_t red = block.val[2];
-                block.val[2] = block.val[0];
-                block.val[0] = red;
-                vst4q_u8(dst + i, block);
+            for (; i + 64 <= image_w * 4; i += 64) {
+                const uint8x16_t swap = {2,1,0,3,6,5,4,7,10,9,8,11,14,13,12,15};
+                uint8x16x4_t block = vld1q_u8_x4(src + i);
+                for (unsigned k=0;k<4;k++) block.val[k]=vqtbl1q_u8(block.val[k],swap);
+                vst1q_u8_x4(dst + i, block);
             }
-            for (; i < flow.w[0] * 4; i += 4) {
+            for (; i < image_w * 4; i += 4) {
                 dst[i] = src[i+2]; dst[i+1] = src[i+1];
                 dst[i+2] = src[i]; dst[i+3] = src[i+3];
             }
@@ -188,20 +219,22 @@ static void pixels(unsigned char *dst, unsigned ds, const unsigned char *src, un
 
 // Output slots are ordered by timestamp and live until the next post.
 static lsfg_npu_t2_answer answer;
-int fg_batch(void *staging, int bgra, int want) {
-    if (want < 1 || want > LSFG_NPU_GENS) return -1;
+int fg_batch(const void *staging, int bgra, int want) {
+    if (want < 0 || want > LSFG_NPU_GENS) return -1;
     lsfg_npu_t2_buf *cur = &frames[seq & 1];
     lsfg_npu_t2_buf *prev = seq ? &frames[(seq - 1) & 1] : NULL;
-    pixels(cur->handle, cur->stride, staging, flow.w[0] * 4, bgra);
+    pixels(cur->handle, cur->stride, staging, image_w * 4, bgra);
     ++seq;
-    if (!lsfg_npu_pipe_t2_post(worker, seq, seq, prev, cur, flow.w[0], flow.h[0], 50, 250, want)
+    if (!lsfg_npu_pipe_t2_post(worker, seq, seq, prev, cur, image_w, image_h, 50, 250, want)
         || !lsfg_npu_pipe_t2_join(worker, &answer)) return -1;
     return answer.ngen;
 }
 
 void fg_output(void *output, int bgra, int i) {
-    pixels(output, flow.w[0] * 4, answer.gen[i].handle, answer.gen[i].stride, bgra);
+    pixels(output, image_w * 4, answer.gen[i].handle, answer.gen[i].stride, bgra);
 }
+
+#endif
 
 int fg_generate(void *staging, int bgra) {
     int n = fg_batch(staging, bgra, 1);
@@ -215,11 +248,32 @@ static struct {
     pthread_t thread;
     pthread_mutex_t lock;
     pthread_cond_t wake;
-    unsigned char *input, *output;
+    const void *input;
+    unsigned char *output;
+    atomic_int expired;
     size_t bytes;
     uint64_t id, previous, duration;
     int started, quit, busy, result, want, bgra;
+#ifndef DECKY_HYBRID
+    // At 2x retain one adjacent input across an isolated timeout. Never
+    // chain a second catch-up or present an answer after its deadline.
+    const void *pending_input;
+    unsigned char *pending_output;
+    int catchup;
+#endif
 } job = {.lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER};
+
+#ifndef DECKY_HYBRID
+// Published to the pipe thread by t2_post and consumed before t2_join
+// returns. Standalone synchronous calls leave the destination unset.
+static unsigned char *early_output;
+static int copied_outputs;
+void decky_t2_copy(const lsfg_npu_t2_buf *buf, int index) {
+    if (!early_output || index!=copied_outputs || atomic_load(&job.expired)) return;
+    pixels(early_output+index*job.bytes, image_w*4, buf->handle, buf->stride, job.bgra);
+    ++copied_outputs;
+}
+#endif
 
 static void *run_jobs(void *unused) {
     (void)unused;
@@ -230,15 +284,41 @@ static void *run_jobs(void *unused) {
         pthread_mutex_unlock(&job.lock);
         struct timespec begin, end;
         clock_gettime(CLOCK_MONOTONIC, &begin);
-        int n = fg_batch(job.input, job.bgra, job.want);
-        // A skipped input means the DSP history is not the displayed pair.
-        if (n > 0 && job.previous + 1 != job.id) n = 0;
-        for (int j = 0; j < n; ++j)
+        // After a missed input update motion history without requesting any
+        // outputs for the non-adjacent pair. Tier 2 accepts ng=0 for this.
+        int want = job.previous + 1 == job.id ? job.want : 0;
+#ifdef DECKY_HYBRID
+        destination=job.output;
+#else
+        copied_outputs=0;
+        early_output=job.output;
+#endif
+        int n = fg_batch(job.input, job.bgra, want);
+        int first=0;
+#ifndef DECKY_HYBRID
+        early_output=NULL;
+        first=copied_outputs;
+#endif
+        for (int j = first; j < n; ++j) {
+            // The presenter may have given up while the DSP was running.
+            if (atomic_load(&job.expired)) { n = 0; break; }
             fg_output(job.output + j * job.bytes, job.bgra, j);
+        }
         pthread_mutex_lock(&job.lock);
         clock_gettime(CLOCK_MONOTONIC, &end);
         job.duration = (end.tv_sec - begin.tv_sec) * 1000000000LL + end.tv_nsec - begin.tv_nsec;
         job.previous = job.id;
+#ifndef DECKY_HYBRID
+        if (n>=0 && !job.quit && job.pending_input) {
+            job.input=job.pending_input;
+            job.output=job.pending_output;
+            job.pending_input=NULL;
+            job.catchup=1;
+            ++job.id;
+            atomic_store(&job.expired,0);
+            continue;
+        }
+#endif
         job.result = n;
         job.busy = 0;
         pthread_cond_signal(&job.wake);
@@ -250,14 +330,13 @@ static void *run_jobs(void *unused) {
 int fg_async_start(unsigned w, unsigned h) {
     if (job.started) return 0;
     job.bytes = (size_t)w*h*4;
-    job.input = malloc(job.bytes);
-    if (!job.input) return 0;
     job.quit = job.busy = job.result = 0;
     job.duration = job.previous = job.id = 0;
-    if (pthread_create(&job.thread, NULL, run_jobs, NULL)) {
-        free(job.input);
-        return 0;
-    }
+#ifndef DECKY_HYBRID
+    job.pending_input=NULL;
+    job.catchup=0;
+#endif
+    if (pthread_create(&job.thread, NULL, run_jobs, NULL)) return 0;
     return job.started = 1;
 }
 
@@ -265,34 +344,61 @@ void fg_async_stop(void) {
     if (!job.started) return;
     pthread_mutex_lock(&job.lock);
     job.quit = 1;
+#ifndef DECKY_HYBRID
+    job.pending_input=NULL;
+    job.pending_output=NULL;
+#endif
+    atomic_store(&job.expired, 1);
     pthread_cond_signal(&job.wake);
     pthread_mutex_unlock(&job.lock);
     pthread_join(job.thread, NULL);
-    free(job.input);
+    job.input = job.output = NULL;
     job.started = 0;
 }
 
-// -2 means still working. No new job was submitted in that case.
+static _Thread_local int lend_fifo;
+void fg_lend_fifo(int enable) { lend_fifo=enable; }
+
+// -2 keeps the old input pinned. -3 pins the immediately preceding
+// original instead. The presenter already protects the current original.
 int fg_exchange(const void *src, void *out, int bgra, int want, uint64_t id, uint64_t *duration) {
     pthread_mutex_lock(&job.lock);
-    // A near miss would also invalidate the next motion pair. Limit the
-    // grace period to 3 ms, never wait for an entire DSP invocation.
+    // A near miss would also invalidate the next motion pair. The presenter
+    // may lend us part of its FIFO image acquisition budget at 2x.
     if (job.busy) {
         struct timespec end;
         clock_gettime(CLOCK_REALTIME, &end);
         end.tv_nsec += 3000000;
+        if (lend_fifo && job.id+1==id && job.want==1 && want==1)
+            end.tv_nsec += 2000000;
         if (end.tv_nsec >= 1000000000) { ++end.tv_sec; end.tv_nsec -= 1000000000; }
         while (job.busy && !pthread_cond_timedwait(&job.wake, &job.lock, &end)) {}
         if (job.busy) {
+            atomic_store(&job.expired, 1);
+            int late=-2;
+#ifndef DECKY_HYBRID
+            job.pending_input=NULL;
+            if (job.id+1==id) {
+                late=-3;
+                if (!job.catchup && job.want==1 && want==1 && job.bgra==bgra) {
+                    job.pending_input=src;
+                    job.pending_output=out;
+                }
+            }
+#endif
             pthread_mutex_unlock(&job.lock);
-            return -2;
+            return late;
         }
     }
     *duration = job.duration;
     int n = job.result;
     if (n >= 0) {
         if (job.id + 1 != id) n = 0;
-        memcpy(job.input, src, job.bytes);
+#ifndef DECKY_HYBRID
+        job.catchup=0;
+#endif
+        job.input = src;
+        atomic_store(&job.expired, 0);
         job.id = id;
         job.output = out;
         job.bgra = bgra;

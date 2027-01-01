@@ -52,7 +52,7 @@ export interface GlobalConfig {
 
 export interface HexagonStatus {
   state: "idle" | "active" | "ready" | "off" | "starting" | "waiting";
-  model?: "3.1";
+  model?: "3.1" | "4";
   rate?: number;
   target?: number;
   source?: number;

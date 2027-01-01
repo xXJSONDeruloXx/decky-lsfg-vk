@@ -42,7 +42,7 @@ struct FrameLease {
     return text
 
 
-def build(zig, engine, cache):
+def build(zig, engine, cache, vector_only=False):
     dsp = engine / "dsp"
     work = cache / "cooperative"
     work.mkdir(exist_ok=True)
@@ -51,6 +51,8 @@ def build(zig, engine, cache):
              "-fdata-sections", "-fvisibility=hidden", "-fno-stack-protector",
              "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-builtin-memmove",
              "-nostdlibinc", "-I", dsp / "sys", "-I", dsp, "-I", dsp / "kernels"]
+    if vector_only:
+        flags.append("-DTF_NO_MATRIX_UNIT")
     objects = []
     for src in [*sorted(dsp.glob("tf_*.cpp")), dsp / "thorflow_dsp.cpp", dsp / "thorflow_skel.c", dsp / "runtime.c"]:
         if src.name == "tf_flow.cpp":

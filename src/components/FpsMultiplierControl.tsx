@@ -1,7 +1,7 @@
-import { Focusable, PanelSectionRow, SliderField } from "@decky/ui";
+import { Focusable, PanelSectionRow, SliderField, ToggleField } from "@decky/ui";
 import { useEffect, useRef } from "react";
 import { ConfigurationData } from "../config/configSchema";
-import { MULTIPLIER } from "../config/generatedConfigSchema";
+import { HEXAGON_AUTO, MULTIPLIER } from "../config/generatedConfigSchema";
 import t from "../i18n/i18n";
 
 interface FpsMultiplierControlProps {
@@ -33,14 +33,17 @@ export function FpsMultiplierControl({
     return () => cancelAnimationFrame(frame);
   }, [autoFocus, onAutoFocus]);
 
-  const label = npu ? t("CONFIG_HEXAGON_LIMIT", "NPU multiplier limit") : "FPS multiplier";
+  const auto = config.hexagon_auto !== false;
+  const label = !npu ? "FPS multiplier" : auto
+    ? t("CONFIG_HEXAGON_LIMIT", "NPU multiplier limit")
+    : t("CONFIG_HEXAGON_FIXED", "Fixed NPU multiplier");
   const limit = npu ? 4 : 6;
   const value = Math.min(config.multiplier, limit);
   const multiplierLabel = value === 1
     ? t("MULTIPLIER_OFF", "Off")
     : `${value}x`;
 
-  return (
+  return <>
     <PanelSectionRow>
       <Focusable ref={focusableRef} noFocusRing>
         <SliderField
@@ -64,5 +67,15 @@ export function FpsMultiplierControl({
         />
       </Focusable>
     </PanelSectionRow>
-  );
+    {npu && (
+      <PanelSectionRow>
+        <ToggleField
+          label={t("CONFIG_HEXAGON_AUTO", "Auto-adjust multiplier")}
+          description={t("CONFIG_HEXAGON_AUTO_DESC", "Reduce the multiplier below 70% frame delivery over 3 seconds. Turn off to keep the selected multiplier and skip late frames.")}
+          checked={auto}
+          onChange={(value) => onConfigChange(HEXAGON_AUTO, value)}
+        />
+      </PanelSectionRow>
+    )}
+  </>;
 }

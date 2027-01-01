@@ -24,9 +24,33 @@ if grep -Eq '"active_clients"[[:space:]]*:[[:space:]]*[1-9]' /run/vela-npu/diag/
     echo "Vela has priority. Keeping GPU frame generation." >"$cache/runtime.log"
     exec "$@"
 fi
+mode=tier2
+case "${SteamAppId:-}" in
+    ''|*[!0-9]*) ;;
+    *) if [ -r "${LSFGVK_CONFIG:-}" ]; then
+        mode=$(awk -v app="$SteamAppId" '
+            /^\[/ { selected=0 }
+            /^active_in = \[/ { selected=index($0, "\"" app "\"") }
+            selected && /^# decky: hexagon_mode = "hybrid(31|4)"\r?$/ {
+                print (index($0,"hybrid4") ? "hybrid4" : "hybrid31"); exit
+            }' "$LSFGVK_CONFIG")
+    fi ;;
+esac
 [ -r "$dll" ] || dll="$HOME/.local/share/Steam/steamapps/common/Lossless Scaling/Lossless.dll"
+case "$mode" in
+    hybrid31|hybrid4)
+        dir="$dir/hybrid"
+        DECKY_FG_VK_DLL="$(dirname "$dll")/lsfg-vk.dll"
+        DECKY_FG_MODEL=3.1
+        if [ "$mode" = hybrid4 ]; then
+            dll="$DECKY_FG_VK_DLL"
+            DECKY_FG_MODEL=4
+        fi
+        export DECKY_FG_MODEL DECKY_FG_VK_DLL
+        ;;
+esac
 [ -r "$dll" ] || {
-    echo "Lossless.dll missing, keeping GPU settings" >"$cache/probe.log"
+    echo "Model DLL missing, keeping GPU settings" >"$cache/probe.log"
     exec "$@"
 }
 for file in layer.json libdecky_hexagon.so libthorflow_skel.so probe; do

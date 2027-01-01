@@ -1,0 +1,452 @@
+diff --git a/dsp/kernels/l4_pipe.h b/dsp/kernels/l4_pipe.h
+index 5e3c04b..7fe2187 100644
+--- a/dsp/kernels/l4_pipe.h
++++ b/dsp/kernels/l4_pipe.h
+@@ -75,6 +75,28 @@ class Pipe {
+   bool plan(int w, int h, int threads, const Blob* b, size_t vtcm_most, bool with_unit = false);
+   size_t vtcm_bytes() const { return vneed; }
+   size_t ddr_bytes() const { return dneed; }
++  // Vector-only session: menu history stays in DDR. Save only the live feature planes.
++  size_t history_bytes() const {
++    size_t bytes = 0;
++    for (int l=0; l<n; ++l) bytes += (size_t)feat[0][l].h * feat[0][l].rs;
++    return bytes;
++  }
++  void history(bool save) {
++    uint8_t* buf = dbase + dneed;
++    for (int l=0; l<n; ++l) {
++      const Img& m = feat[cur][l];
++      size_t bytes = (size_t)m.h * m.rs;
++      if (save) memcpy(buf, m.p - MARGIN, bytes);
++      else memcpy(m.p - MARGIN, buf, bytes);
++      buf += bytes;
++    }
++  }
++  void resume(uint8_t* vtcm) {
++    vbase = vtcm;
++    memset(vtcm, 0, vneed);
++    build(vtcm, dbase);
++    if (held) history(false);
++  }
+   void place(uint8_t* vtcm, uint8_t* ddr);                        // 2 KB and 128 bytes aligned; clears what must be zero
+   void begin(const Io& io, bool reset);                           // before the workers' work()
+   void work(int worker, Unit unit = VECTOR);                      // every worker once a frame
+@@ -605,7 +627,7 @@ inline bool Pipe::plan(int w, int h, int threads, const Blob* b, size_t vtcm_mos
+     }
+     return false;
+   };
+-  if (matrix ? !unit_fits() : !largest(true, 8) && !largest(false, 4)) return false;
++  if (matrix ? !unit_fits() : !largest(false, 4)) return false;
+   for (spread = n; spread; spread--) { build(nullptr, nullptr); if (vneed <= vtcm_most) break; }   // the lines between the planes, if there is room
+   if (!spread) build(nullptr, nullptr);
+   return ok && feat[0][0].rs <= 32767 && connect() && dry_run();
+diff --git a/dsp/tf_lsfg4.cpp b/dsp/tf_lsfg4.cpp
+index 44a2000..980c3a6 100644
+--- a/dsp/tf_lsfg4.cpp
++++ b/dsp/tf_lsfg4.cpp
+@@ -78,6 +78,7 @@ extern "C" int tf_lsfg4_open(tf_lsfg4** out, const int* cfg, int flags, const ui
+   // the matrix unit is asked for only when its graph has room beside all the vector workers asked for
+   auto plan_unit = [&](size_t vtcm) { return f->pipe.plan(f->w, f->h, f->asked, &f->blob, vtcm, true); };
+   const uint32_t cap = (uint32_t)cfg[TFE_CFG_VTCM_BYTES];
++  if (cap != (4u << 20) || !(flags & TFE_FLAG_VECTOR_ONLY)) { tf_lsfg4_close(f); return TF_ERR_ARGS; }
+   f->matrix = flags & TFE_FLAG_VECTOR_ONLY ? TFL_UNIT_UNWANTED : !tf_unit_known() ? TFL_UNIT_UNKNOWN : !plan_unit(cap ? cap : 8u << 20) ? TFL_UNIT_NO_ROOM : TFL_UNIT_USED;
+   f->vtcm.unit = f->matrix == TFL_UNIT_USED;
+   const int rc = tf_frame_vtcm_acquire(&f->vtcm, cap);
+@@ -90,13 +91,14 @@ extern "C" int tf_lsfg4_open(tf_lsfg4** out, const int* cfg, int flags, const ui
+     if (plan_unit(f->vtcm.size)) f->threads = f->asked; else { f->matrix = TFL_UNIT_NO_ROOM; plan_vectors(f); }
+     if (f->pipe.ddr_bytes() > ddr) ddr = f->pipe.ddr_bytes();
+   }
+-  f->ddr = (uint8_t*)tf_alloc(ddr);
++  f->ddr = (uint8_t*)tf_alloc(ddr + f->pipe.history_bytes());
+   if (!f->ddr) { tf_lsfg4_close(f); return TF_ERR_NOMEM; }
+   f->pipe.place((uint8_t*)f->vtcm.ptr, f->ddr);
+   f->pipe.ticks = clock_now;
+   f->pipe.patience = L4_PATIENCE;
+   info[5] = f->matrix; info[8] = f->vtcm.size; info[9] = (int64_t)f->pipe.vtcm_bytes(); info[10] = (int64_t)f->pipe.ddr_bytes();
+   info[11] = f->pipe.level_count() | f->threads << 8;
++  if (tf_vtcm_release(&f->vtcm)) { tf_lsfg4_close(f); return TF_ERR_VTCM; }
+   *out = f;
+   return 0;
+ }
+@@ -122,6 +124,8 @@ extern "C" int tf_lsfg4_run(tf_lsfg4* f, tf_engine* e, const uint8_t* in, int in
+   if (!ok) return TF_ERR_ARGS;
+
+   const uint64_t t0 = tf_ticks(), c0 = tf_pcycles();
++  if (tf_vtcm_acquire(&f->vtcm, 4u << 20, 5000)) return TF_ERR_VTCM;
++  f->pipe.resume((uint8_t*)f->vtcm.ptr);
+   memset(f->pipe.spent, 0, sizeof f->pipe.spent);
+   f->pipe.begin(io, (flags & TFR_RESET) != 0);
+   // the unit's worker first: whether there is one decides the graph
+@@ -142,6 +146,8 @@ extern "C" int tf_lsfg4_run(tf_lsfg4* f, tf_engine* e, const uint8_t* in, int in
+   for (int k = 0; k < f->threads; k++) for (int s = 0; s < NSLOT; s++) { st[TFL_ST_PASS0 + s] += (int64_t)f->pipe.spent[k][s]; busy += (int64_t)f->pipe.spent[k][s]; }
+   if (unit) for (int s = 0; s < NSLOT; s++) { const int64_t t = (int64_t)f->pipe.spent[f->threads][s]; st[TFL_ST_PASS0 + s] += t; st[TFL_ST_UNIT_TICKS] += t; }
+   static_assert(TFL_ST_PASS0 + NSLOT <= TFR_ST_RAN, "the passes' statistics");
++  if (done) f->pipe.history(true);
++  if (tf_vtcm_release(&f->vtcm)) rc = TF_ERR_VTCM;
+   st[TFF_ST_TOTAL] = (int64_t)(tf_ticks() - t0);
+   st[TFF_ST_PCYCLES] = (int64_t)(tf_pcycles() - c0);
+   st[TFR_ST_RAN] = !rc && f->pipe.generated();
+diff --git a/host/lsfg_npu_engine.c b/host/lsfg_npu_engine.c
+index a9d662d..a7efff7 100644
+--- a/host/lsfg_npu_engine.c
++++ b/host/lsfg_npu_engine.c
+@@ -419,7 +419,7 @@ int lsfg_npu_engine_fd_map(lsfg_npu_engine *f, int slot, int fd, void *addr, siz
+             if (rc == 0) va = NULL;
+         }
+     } else {
+-        rc = f->rpc->fastrpc_mmap(LSFG_NPU_RPC_CDSP, fd, NULL, 0, map_len, LSFG_NPU_FASTRPC_MAP_FD_NOMAP);
++        rc = -1; /* ArmadaOS needs the mapped address. */
+     }
+ #if defined(__ANDROID__) || defined(__linux__)
+     if (rc != 0 && !addr) {
+diff --git a/host/lsfg_npu_local.c b/host/lsfg_npu_local.c
+index 8734bc0..98f05f2 100644
+--- a/host/lsfg_npu_local.c
++++ b/host/lsfg_npu_local.c
+@@ -570,7 +570,7 @@ static int block_make(server *s, uint32_t w, uint32_t h) {
+ static int engine_make(server *s, uint32_t w, uint32_t h, const char *params, const uint8_t *blob, size_t blob_len) {
+     lsfg_npu_engine_options fo;
+     lsfg_npu_engine_default_options(&fo);
+-    fo.threads = 0;      // auto-scale from TFB_INFO hvx128 (up to 6 HVX threads)
++    fo.vtcm_bytes = 4u << 20; fo.threads = 4;      // auto-scale from TFB_INFO hvx128 (up to 6 HVX threads)
+     fo.out_f16 = 1;      // convert motion outputs to IEEE FP16 directly on HVX
+     s->cur_corner = s->corner >= 0 ? s->corner : 2;   // auto starts at NOM_PLUS (2)
+     s->corner_cool = 0; s->corner_t2_active = 0;
+diff --git a/host/lsfg_npu_params_l4.c b/host/lsfg_npu_params_l4.c
+index 227259a..6bbbdc9 100644
+--- a/host/lsfg_npu_params_l4.c
++++ b/host/lsfg_npu_params_l4.c
+@@ -32,33 +32,58 @@ static int slot_of(const pass* p, int64_t var) {
+ }
+
+ static int open_pass(const uint8_t* dll, size_t n, int id, pass* p, lnp_err* e) {
+-    const uint8_t* b = NULL;
+-    size_t len = 0, nw = 0;
+-    uint32_t* w = NULL;
+-    lnp_cbuf cb;
+-    memset(p, 0, sizeof *p);
++    // Representative non-initial level with the moving frame in the lower layers.
++    static const int resources[] = {115,116,117,118,119,121,128,129,130,131,133,
++        104,105,106,107,108,109,122,123,124,125,127,110,111,112,113,114,120};
++    int vk = id==403 ? 102 : id==433 ? 126 : id==434 ? 132 : resources[id-405];
++    int iteration = vk==122 ? 8 : 1;
++    memset(p,0,sizeof *p);
+     p->e = e;
+-    int rc = lnp_pe_resource(dll, n, (uint32_t)id, &b, &len, e);
+-    if (rc) return rc;
+-    if (len < 4 || memcmp(b, "DXBC", 4)) return lnp_fail(e, LSFG_NPU_PARAMS_EFORMAT, "not a D3D11 shader");
+-    if ((rc = lnp_dxbc_cbuf(b, len, &cb, e))) return rc;
+-    if (!lsfg_npu_translate_dxbc || lsfg_npu_translate_dxbc(b, len, &w, &nw)) return lnp_fail(e, ESH, "it does not translate from DXBC");
+-    rc = lnp_spv_analyse_dxbc((const uint8_t*)w, nw * 4, &cb, NULL, 0, 0, &p->s, e);
+-    free(w);
+-    if (rc) return rc;
+-    p->nin = lnp_by_binding(&p->s, 0, p->in, LNP_MAX_IMAGES);
+-    p->nout = lnp_by_binding(&p->s, 1, p->out, LNP_MAX_IMAGES);
+-    /* binding order: the sampler with zeros outside comes first where there are two; 432 has only the clamping one */
+-    int64_t lo = INT64_MAX, hi = -1;
+-    for (int i = 0; i < p->s.nnode; i++)
+-        if (p->s.node[i].op == OP_SAMPLE) {
+-            const int64_t v = p->s.node[i].iv[1];
+-            if (v < lo) lo = v;
+-            if (v > hi) hi = v;
++    const uint8_t *src;
++    size_t len;
++    const lnp_set sets[] = {{"SourceIndex",vk>=110},{"FirstIter",0},{"Iteration",iteration},{"Order",0}};
++    int rc = lnp_pe_resource(dll,n,vk,&src,&len,e);
++    if (!rc) rc = lnp_spv_analyse(src,len,sets,4,0,&p->s,e);
++    if (!rc) {
++        p->nin = lnp_by_binding(&p->s,0,p->in,LNP_MAX_IMAGES);
++        p->nout = lnp_by_binding(&p->s,1,p->out,LNP_MAX_IMAGES);
++        p->border = p->clamp = -1;
++        for (int i=0;i<p->s.nnode;i++) {
++            const lnp_node *x = &p->s.node[i];
++            if (x->op != OP_SAMPLE) continue;
++            int binding = x->iv[1];
++            if (binding == 1) p->border = x->iv[1];
++            else if (binding == 3) p->clamp = x->iv[1];
++            else { rc = lnp_fail(e,ESH,"unknown sampler"); break; }
+         }
+-    p->border = id == 432 ? -1 : lo;
+-    p->clamp = id == 432 || lo != hi ? hi : -1;
+-    return 0;
++        // Discard descriptor handles used only to address another layer.
++        int ni=0,no=0;
++        for (int i=0;i<p->nin;i++) {
++            for (int j=0;j<p->s.nnode;j++) {
++                const lnp_node *node=&p->s.node[j];
++                if ((node->op==OP_SAMPLE || node->op==OP_SIZE) && node->iv[0]==p->in[i]) {
++                    p->in[ni++]=p->in[i];
++                    break;
++                }
++            }
++        }
++        for (int i=0;i<p->nout;i++) {
++            for (int j=0;j<p->s.nstore;j++) if (p->s.store[j].image==p->out[i]) {
++                p->out[no++]=p->out[i];
++                break;
++            }
++        }
++        p->nin=ni;
++        p->nout=no;
++        if ((vk==102 || vk==127) && ni==4) {
++            for (int j=0;j<2;j++) {
++                int tmp=p->in[j];
++                p->in[j]=p->in[j+2];
++                p->in[j+2]=tmp;
++            }
++        }
++    }
++    return rc;
+ }
+ static void close_pass(pass* p) { lnp_spv_free(&p->s); }
+
+@@ -377,9 +402,9 @@ static int write_match(pass* p, const search* m, uint8_t* out, lnp_err* e) {
+
+ /* ---- the passes without weights of their own */
+ /* 432: each of four images enlarged as it is */
+-static int check_enlarge(pass* p, lnp_err* e) {
+-    if (p->nin != 4 || p->nout != 4) return lnp_fail(e, ESH, "%d images in, %d out", p->nin, p->nout);
+-    for (int o = 0; o < 16; o++) {
++static int check_enlarge(pass* p, int images, lnp_err* e) {
++    if (p->nin != images || p->nout != images) return lnp_fail(e, ESH, "%d images in, %d out", p->nin, p->nout);
++    for (int o = 0; o < images * 4; o++) {
+         const lnp_term* t;
+         int nt, rc = output_of(p, o / 4, o % 4, PLAIN, &t, &nt);
+         place q;
+@@ -419,15 +444,15 @@ int lsfg_npu_l4_build(const void* dll, size_t dll_len, uint8_t** out, size_t* ou
+     uint8_t* b = (uint8_t*)calloc(1, L4_BYTES);
+     linear* L = (linear*)malloc(sizeof *L);
+     int rc = b && L ? 0 : lnp_fail(&in, LSFG_NPU_PARAMS_ENOMEM, "out of memory"), id = 0;
+-    for (int k = 0; !rc && k < L4_NCONV + 4 + 2; k++) {
++    for (int k = 0; !rc && k < L4_NCONV + 4 + 4; k++) {
+         const form* f = k < L4_NCONV ? &FORM[k] : NULL;
+         const search* m = !f && k < L4_NCONV + 4 ? &SEARCH[k - L4_NCONV] : NULL;
+         pass p;
+-        id = f ? f->id : m ? m->id : k == L4_NCONV + 4 ? 403 : 432;
++        id = f ? f->id : m ? m->id : k == L4_NCONV + 4 ? 403 : 432 + k - (L4_NCONV + 5);
+         if ((rc = open_pass((const uint8_t*)dll, dll_len, id, &p, &in))) { close_pass(&p); break; }
+         if (f) { if (!(rc = read_linear(&p, f, L))) rc = write_linear(f, L, b, b + L4_CONV + k * LNP_CONV_BYTES, &in); }
+         else if (m) rc = write_match(&p, m, b + L4_MATCH + (k - L4_NCONV) * L4_MATCH_BYTES, &in);
+-        else rc = id == 403 ? check_moved(&p, &in) : check_enlarge(&p, &in);
++        else rc = id == 403 ? check_moved(&p, &in) : check_enlarge(&p, id==433 ? 2 : 4, &in);
+         close_pass(&p);
+     }
+     free(L);
+@@ -454,12 +479,12 @@ int lsfg_npu_l4_check(const void* saved, size_t len, const void* dll, size_t dll
+     return rd32le(b + 20) == (uint32_t)key && rd32le(b + 24) == (uint32_t)(key >> 32) ? 0 : LSFG_NPU_PARAMS_EFORMAT;
+ }
+
+-/* Whether the DLL has LSFG 4's shaders at all (3.3 on): the resources, not their form. */
++/* FP32 Vulkan resources only. */
+ int lsfg_npu_l4_present(const void* dll, size_t dll_len) {
+-    for (uint32_t id = 401; id <= 432; id++) {
++    for (uint32_t id=101; id<=133; id++) {
+         const uint8_t* p;
+         size_t n;
+-        if (!dll || lnp_pe_resource((const uint8_t*)dll, dll_len, id, &p, &n, NULL) || n < 4 || memcmp(p, "DXBC", 4)) return 0;
++        if (!dll || lnp_pe_resource(dll,dll_len,id,&p,&n,NULL) || n<20 || rd32le(p)!=0x07230203u) return 0;
+     }
+     return 1;
+ }
+diff --git a/host/lsfg_npu_params_spv.c b/host/lsfg_npu_params_spv.c
+index 0419c08..9ef05ab 100644
+--- a/host/lsfg_npu_params_spv.c
++++ b/host/lsfg_npu_params_spv.c
+@@ -768,6 +768,30 @@ static int cb_load(ctx* c, int id, sv p) {
+     return set_nodes(c, id, nodes, 4, 1);
+ }
+
++static int image_slot(ctx *c,int vid,int slot,int layer,int storage) {
++    lnp_spv *s=c->s;
++    int b=c->binding[vid];
++    if (b<0 || b>255 || layer<0 || layer>=256) return -1;
++    int key=(b*256+slot)*256+layer;
++    for (int i=0;i<s->nimg;i++) if (s->img[i].binding==key) return s->img[i].var;
++    if (s->nimg>=LNP_MAX_IMAGES) return -1;
++    lnp_image *im=&s->img[s->nimg++];
++    im->binding=key; im->storage=storage;
++    return im->var=c->bound+s->nimg;
++}
++static int layer_slot(ctx *c,int v,int node) {
++    int i=lnp_image_index(c->s,v);
++    if (i<0 || !is_const(c->s,node)) return -1;
++    lnp_image *im=&c->s->img[i];
++    double layer=cval(c->s,node);
++    if (!(layer>=0 && layer<256) || layer!=(int)layer) return -1;
++    int key=im->binding+(int)layer;
++    for (int j=0;j<c->s->nimg;j++) if (c->s->img[j].binding==key) return c->s->img[j].var;
++    if (c->s->nimg>=LNP_MAX_IMAGES) return -1;
++    lnp_image *out=&c->s->img[c->s->nimg++];
++    out->binding=key; out->storage=im->storage;
++    return out->var=c->bound+c->s->nimg;
++}
+ static int load(ctx* c, int id, sv p) {
+     if ((p.k == V_VAR || p.k == V_CHAIN) && is_reg(c, p.x)) {
+         sv whole = {0};
+@@ -790,8 +814,8 @@ static int load(ctx* c, int id, sv p) {
+             }
+             return set_nodes(c, id, nodes, 3, 1);
+         }
+-        if (inner > 0 && inner < c->bound && c->t[inner].k == T_IMAGE) { sv v = {V_IMG, 0, vid, 0}; return set_val(c, id, v); }
+-        if (inner > 0 && inner < c->bound && c->t[inner].k == T_SAMPLER) { sv v = {V_SMP, 0, vid, 0}; return set_val(c, id, v); }
++        if (inner > 0 && inner < c->bound && c->t[inner].k == T_IMAGE) { sv v = {V_IMG, 0, vid, c->t[inner].c}; return set_val(c, id, v); }
++        if (inner > 0 && inner < c->bound && c->t[inner].k == T_SAMPLER) { sv v = {V_SMP, 0, c->binding[vid], 0}; return set_val(c, id, v); }
+         return FAIL("load of a whole variable");
+     }
+     if (p.k != V_CHAIN || p.n < 1) return FAIL("load through an unsupported pointer");
+@@ -799,12 +823,24 @@ static int load(ctx* c, int id, sv p) {
+     const int32_t* idx = c->ip + p.y;
+     if (!is_const(c->s, idx[0])) return FAIL("a pointer with a variable index");
+     if (c->builtin[vid] >= 0) return FAIL("an indexed builtin");
+-    if (vid != c->ubo_var) return FAIL("load from memory other than the uniform block");
++    int tyid = c->t[c->gvar_ty[vid]].b;
++    if (tyid <= 0 || tyid >= c->bound) return FAIL("invalid type");
++    const ty *arr = &c->t[tyid];
++    if (arr->k == T_ARR && arr->a>0 && arr->a<c->bound && c->t[arr->a].k==T_IMAGE) {
++        int ix;
++        int64_t slot = c->s->node[idx[0]].iv[0];
++        if (p.n!=1 || slot<0 || slot>=256 || get_node(c,arr->b,&ix) || !is_const(c->s,ix) || slot>=cval(c->s,ix))
++            return FAIL("descriptor index out of range");
++        int v = image_slot(c,vid,(int)slot,0,c->t[arr->a].a==2);
++        if (v<0) return FAIL("invalid descriptor");
++        return set_val(c,id,(sv){V_IMG,0,v,c->t[arr->a].c});
++    }
++    if (arr->k!=T_STRUCT || (c->gvar_sc[vid]!=2 && c->gvar_sc[vid]!=9)) return FAIL("unexpected block");
+     int64_t f = c->s->node[idx[0]].iv[0];
+-    const ty* st = &c->t[c->ubo_ty];
++    const ty* st = arr;
+     if (f < 0 || f >= st->b) return FAIL("uniform field %lld out of range", (long long)f);
+     int ft = c->ip[st->a + f], dt = sdt(c, ft, 0);
+-    const char* nm = member_name(c, c->ubo_ty, (int)f);
++    const char* nm = member_name(c, tyid, (int)f);
+     char name[80];
+     if (nm) snprintf(name, sizeof name, "%.60s", nm); else snprintf(name, sizeof name, "field%lld", (long long)f);
+     if (dt < 0) return FAIL("uniform field of an unsupported type");
+@@ -858,6 +894,10 @@ static int interpret(ctx* c, const uint32_t* body, int nbody, int stop_after) {
+         pc += n;
+ #define NEED(k) do { if (na < (k)) return FAIL("instruction %d too short", op); } while (0)
+         if (op == 56) continue;                                            /* FunctionEnd */
++        if (op==255 && cur>=0) {
++            for (int j=0;j<c->nedge;j++) if (c->edge[3*j+1]==cur) return FAIL("branch to unreachable");
++            continue;
++        }
+         if (op == 253) { if (cur >= 0 && s->node[c->reach[cur]].iv[0]) returned = 1; continue; }   /* Return */
+         if (op == 248) {                                                   /* Label */
+             NEED(1);
+@@ -883,7 +923,8 @@ static int interpret(ctx* c, const uint32_t* body, int nbody, int stop_after) {
+             continue;
+         }
+         if (cur < 0) return FAIL("an instruction before the first label");
+-        if (c->cb && !s->node[c->reach[cur]].iv[0]) {                       /* a block never run: its edges only */
++        if (op==251 && na==2) { if ((r=add_edge(c,cur,(int)a[1],c->reach[cur]))) return r; continue; }
++        if (!s->node[c->reach[cur]].iv[0]) {                       /* a block never run: its edges only */
+             if (op == 250) {
+                 NEED(3);
+                 if ((r = add_edge(c, cur, (int)a[1], c->reach[cur])) || (r = add_edge(c, cur, (int)a[2], c->reach[cur]))) return r;
+@@ -908,16 +949,15 @@ static int interpret(ctx* c, const uint32_t* body, int nbody, int stop_after) {
+         if (op == 245) {                                                   /* Phi */
+             NEED(4);
+             if (na % 2) return FAIL("malformed phi");
+-            sv pv[16];
++            sv out={0};
+             int np = (na - 2) / 2;
+             if (np > 16) return FAIL("a phi with too many parents");
+-            for (int k = 0; k < np; k++) if ((r = get(c, (int)a[2 + 2 * k], &pv[k], 0))) return r;
+-            sv out = pv[np - 1];
+-            for (int k = np - 2; k >= 0; k--) {
+-                int cnd = find_edge(c, (int)a[3 + 2 * k], cur);
+-                if (cnd < 0) return FAIL("a phi parent without an edge");
+-                if (s->node[cnd].iv[0]) out = pv[k];
++            for (int k=0;k<np;k++) {
++                int edge=find_edge(c,(int)a[3+2*k],cur);
++                if (edge<0) return FAIL("missing edge");
++                if (s->node[edge].iv[0] && (r=get(c,(int)a[2+2*k],&out,0))) return r;
+             }
++            if (!out.k) return FAIL("no phi input");
+             if ((r = set_val(c, (int)a[1], out))) return r;
+             continue;
+         }
+@@ -986,6 +1026,7 @@ static int interpret(ctx* c, const uint32_t* body, int nbody, int stop_after) {
+             NEED(4);
+             if ((r = get(c, (int)a[2], &x, 0)) || (r = get(c, (int)a[3], &y, 0))) return r;
+             if (x.k != V_SI || comps(c, y, ys, 16) < 2) return FAIL("an unsupported sample");
++            if (comps(c,y,ys,16)==3 && (x.x=layer_slot(c,x.x,ys[2]))<0) return FAIL("unknown sample layer");
+             uint32_t mask = na > 4 ? a[4] : 0;
+             int k = 5, off[2] = {0, 0};
+             if (mask & 1) k++;
+@@ -1022,11 +1063,19 @@ static int interpret(ctx* c, const uint32_t* body, int nbody, int stop_after) {
+             if ((r = get(c, (int)a[0], &im, 0)) || (r = get(c, (int)a[1], &co, 0)) || (r = get(c, (int)a[2], &v, 0))) return r;
+             int cn = comps(c, co, xs, 16), vn = comps(c, v, ys, 4);
+             if (im.k != V_IMG || cn < 2 || vn < 1) return FAIL("an unsupported image store");
++            if (cn==3 && (im.x=layer_slot(c,im.x,xs[2]))<0) return FAIL("unknown write layer");
+             if (s->nstore >= 8) return FAIL("too many image stores");
+             if (!s->node[c->reach[cur]].iv[0]) return FAIL("a conditional image store");
+             lnp_store* st = &s->store[s->nstore++];
+             st->image = im.x; st->x = xs[0]; st->y = xs[1]; st->guard = c->reach[cur]; st->nval = vn;
+-            for (int k = 0; k < vn; k++) st->val[k] = ys[k];
++            for (int k = 0; k < vn; k++) {
++                st->val[k] = ys[k];
++                /* RGBA8 UNORM saturates on conversion. A filtered copy stays in range. */
++                if (im.y==4 && s->node[ys[k]].op!=OP_SAMPLE) {
++                    int lo=mk_const(s,DT_F32,0,0,0), hi=mk_const(s,DT_F32,1,0,0);
++                    if (lo<0 || hi<0 || (st->val[k]=mk_op(s,OP_CLAMP,DT_F32,3,ys[k],lo,hi))<0) return NOMEM();
++                }
++            }
+             if (stop_after && s->nstore >= stop_after) return 0;
+             break;
+         }
+@@ -1180,6 +1229,15 @@ static int interpret(ctx* c, const uint32_t* body, int nbody, int stop_after) {
+             if ((r = set_nodes(c, (int)a[1], nodes, cnt, x.k == V_COMP))) return r;
+             break;
+         }
++        case 137: {
++            NEED(4);
++            int u,v;
++            if ((r=get_node(c,(int)a[2],&u)) || (r=get_node(c,(int)a[3],&v))) return r;
++            if (!is_const(s,u) || !is_const(s,v) || !(uint32_t)s->node[v].iv[0]) return FAIL("nonconstant modulo");
++            int res=mk_const(s,dt,0,(uint32_t)s->node[u].iv[0]%(uint32_t)s->node[v].iv[0],1);
++            if ((r=set_nodes(c,(int)a[1],&res,1,0))) return r;
++            break;
++        }
+         case 129: case 131: case 133: case 136: case 128: case 130: case 132: {
+             NEED(4);
+             int o = op == 129 ? OP_ADD : op == 131 ? OP_SUB : op == 133 ? OP_MUL : op == 136 ? OP_DIV : op == 128 ? OP_IADD : op == 130 ? OP_ISUB : OP_IMUL;
+@@ -1362,7 +1420,7 @@ static int interpret(ctx* c, const uint32_t* body, int nbody, int stop_after) {
+                     nodes[j] = mk_op(s, OP_CLAMP, dt, 3, v, hi ? lo_n : b, hi ? b : hi_n);
+                 }
+                 if ((r = set_nodes(c, (int)a[1], nodes, cnt, vecn > 0))) return r;
+-            } else if (c->cb && fn == 4) {                                /* FAbs */
++            } else if (fn == 4) {                                /* FAbs */
+                 NEED(5);
+                 if ((r = get(c, (int)a[4], &x, 0))) return r;
+                 int cnt = comps(c, x, xs, 16);
+@@ -1453,7 +1511,7 @@ static int analyse(const uint8_t* bytes, size_t nbytes, const lnp_cbuf* cb, cons
+             case 21: if (na < 3) goto short_; y->k = T_INT; y->a = (int)a[1]; y->b = (int)a[2]; break;
+             case 22: if (na < 2) goto short_; y->k = T_FLOAT; y->a = (int)a[1]; break;
+             case 23: case 24: if (na < 3) goto short_; y->k = op == 23 ? T_VEC : T_MAT; y->a = (int)a[1]; y->b = (int)a[2]; break;
+-            case 25: if (na < 8) goto short_; y->k = T_IMAGE; y->a = (int)a[6]; break;
++            case 25: if (na < 8) goto short_; y->k = T_IMAGE; y->a = (int)a[6]; y->c=(int)a[7]; break;
+             case 26: y->k = T_SAMPLER; break;
+             case 27: y->k = T_SI; break;
+             case 28: if (na < 3) goto short_; y->k = T_ARR; y->a = (int)a[1]; y->b = (int)a[2]; break;
+@@ -1490,7 +1548,7 @@ static int analyse(const uint8_t* bytes, size_t nbytes, const lnp_cbuf* cb, cons
+         if (in->k == T_IMAGE) {
+             if (c->binding[id] < 0 || s->nimg >= LNP_MAX_IMAGES) { rc = FAIL("an image without a binding, or too many"); goto done; }
+             lnp_image* im = &s->img[s->nimg++];
+-            im->var = id; im->binding = c->binding[id]; im->storage = in->a == 2;
++            im->var = id; if (c->binding[id]>255) {rc=FAIL("binding range");goto done;} im->binding = c->binding[id]*65536; im->storage = in->a == 2;
+         } else if (in->k == T_STRUCT && c->gvar_sc[id] == 2) {
+             c->ubo_var = id; c->ubo_ty = pt->b;
+         }
+diff --git a/host/lsfg_npu_rpc.c b/host/lsfg_npu_rpc.c
+index 0e1c9c1..7ca81f5 100644
+--- a/host/lsfg_npu_rpc.c
++++ b/host/lsfg_npu_rpc.c
+@@ -35,6 +35,7 @@ static char vendor_error[256];
+
+ static void vendor_load(void) {
+     void *lib = dlopen("libcdsprpc.so", RTLD_NOW);
++    if (!lib) lib = dlopen("/usr/lib64/vela-npu/libcdsprpc.so", RTLD_NOW);
+     if (!lib) {
+         const char *e = dlerror();
+         snprintf(vendor_error, sizeof vendor_error, "libcdsprpc.so: %s", e ? e : "not loaded");

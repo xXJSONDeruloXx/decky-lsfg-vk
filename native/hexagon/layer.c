@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Linux WSI adapter for lsfg-hexagon Tier 2. One foreground swapchain per process.
+// Linux WSI adapter for lsfg-hexagon. One foreground swapchain per process.
 #define VK_NO_PROTOTYPES
 #include <vulkan/vk_layer.h>
 #include <pthread.h>
@@ -44,41 +44,84 @@ static uint64_t now_ns(void) {
 
 // Read only the profile fields emitted by ConfigurationManager. Reopen on
 // each poll because Decky replaces conf.toml atomically.
-typedef struct { int fifo, preserve; } Options;
+typedef struct {
+    int fifo, preserve, multiplier, fixed;
+    unsigned flow_percent;
+} Options;
 
-static int read_profile(const char *path, const char *app, Options *opts) {
-    if (!path || !app || !*app) return 2; // standalone Vulkan tests
-    if (strlen(app) > 20 || strspn(app, "0123456789") != strlen(app)) return 0;
+// ConfigurationManager writes decimal fractions with a dot, even in games
+// that change LC_NUMERIC. Round to the slider's one-percent steps.
+static unsigned flow_percent(const char *value) {
+    if (strncmp(value, "0.", 2)) return 100;
+    value += 2;
+    size_t digits = strspn(value, "0123456789");
+    if (!digits || (value[digits] && value[digits] != '\r' && value[digits] != '\n')) return 100;
+    unsigned percent = (value[0] - '0') * 10;
+    if (digits > 1) percent += value[1] - '0';
+    if (digits > 2 && value[2] >= '5') ++percent;
+    return percent >= 25 ? percent : 100;
+}
+
+static Options read_profile(const char *path, const char *app) {
+    Options opts = {.fifo = 1, .flow_percent = 100};
+    if (!path || !app || !*app) {
+        opts.multiplier = 2; // standalone Vulkan tests
+        return opts;
+    }
+    if (strlen(app) > 20 || strspn(app, "0123456789") != strlen(app)) return opts;
     FILE *f = fopen(path, "re");
-    if (!f) return 0;
+    if (!f) return opts;
     char key[24], *line = NULL;
     size_t capacity = 0;
     snprintf(key, sizeof key, "\"%s\"", app);
-    int match = 0, mult = 0;
+    int match = 0;
     while (getline(&line, &capacity, f) >= 0) {
         if (line[0] == '[' && match) break;
         if (!strncmp(line, "active_in = [", 13)) match = strstr(line, key) != NULL;
         if (!match) continue;
-        if (sscanf(line, "multiplier = %d", &mult) == 1 && !opts) break;
-        if (opts && strstr(line, "override_present_mode = false") == line) opts->fifo = 0;
-        if (opts && strstr(line, "preserve_swapchain_image_count = true") == line) opts->preserve = 1;
+        if (sscanf(line, "multiplier = %d", &opts.multiplier) == 1) continue;
+        if (!strncmp(line, "flow_scale = ", 13)) opts.flow_percent = flow_percent(line + 13);
+        if (line[0] == '#') {
+            line[strcspn(line, "\r\n")] = 0;
+            if (!strcmp(line, "# decky: hexagon_auto = false")) opts.fixed = 1;
+        }
+        if (strstr(line, "override_present_mode = false") == line) opts.fifo = 0;
+        if (strstr(line, "preserve_swapchain_image_count = true") == line) opts.preserve = 1;
     }
     free(line);
     fclose(f);
-    return mult > 4 ? 4 : mult;
-}
-
-static int profile_multiplier(const char *path, const char *app) {
-    return read_profile(path, app, NULL);
-}
-
-static Options options(void) {
-    Options opts = {.fifo = 1};
-    read_profile(getenv("LSFGVK_CONFIG"), getenv("SteamAppId"), &opts);
+    if (opts.multiplier > 4) opts.multiplier = 4;
     return opts;
 }
 
-int fg_open(unsigned, unsigned);
+static Options options(void) {
+    return read_profile(getenv("LSFGVK_CONFIG"), getenv("SteamAppId"));
+}
+
+// v0.2.2 requires both axes >= 256. The DSP uses a single width ratio
+// for both axes, so raise the scale uniformly on small swapchains.
+#ifdef DECKY_HYBRID
+static int model4(void) {
+    const char *model = getenv("DECKY_FG_MODEL");
+    return model && !strcmp(model, "4");
+}
+#endif
+
+static VkExtent2D flow_extent(VkExtent2D image, unsigned percent) {
+    unsigned shorter = image.width < image.height ? image.width : image.height;
+    unsigned num = percent, den = 100;
+#ifdef DECKY_HYBRID
+    if (model4()) {
+        if (image.width * num > 768 * den) { num = 768; den = image.width; }
+        if (image.height * num > 432 * den) { num = 432; den = image.height; }
+    } else
+#endif
+    if (shorter * percent < 25600) { num = 256; den = shorter; }
+    return (VkExtent2D){(image.width * num + den / 2) / den,
+                        (image.height * num + den / 2) / den};
+}
+
+int fg_open(unsigned, unsigned, unsigned, unsigned);
 int fg_ready(void);
 int fg_async_start(unsigned, unsigned);
 void fg_async_stop(void);
@@ -98,6 +141,9 @@ typedef struct Device {
     PFN_vkSetDeviceLoaderData init;
     VkPhysicalDeviceMemoryProperties memory;
     VkPhysicalDevice physical;
+#ifdef DECKY_HYBRID
+    int dma;
+#endif
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR surfaceCaps;
     unsigned family;
     VkQueue *queues;
@@ -175,6 +221,29 @@ static VkResult CreateDevice(VkPhysicalDevice phy, const VkDeviceCreateInfo *inf
     d->init = init;
     link->u.pLayerInfo = next->pNext;
     PFN_vkCreateDevice create = (PFN_vkCreateDevice)next->pfnNextGetInstanceProcAddr(i->handle, "vkCreateDevice");
+#ifdef DECKY_HYBRID
+    // Only opt into external buffers on devices exposing both Linux extensions.
+    VkDeviceCreateInfo enhanced = *info;
+    const char *names[258];
+    PFN_vkEnumerateDeviceExtensionProperties enumerate = VK(i, EnumerateDeviceExtensionProperties);
+    VkExtensionProperties available[512];
+    uint32_t count_ext = 512;
+    if (enumerate && info->enabledExtensionCount <= 256 &&
+        enumerate(phy, NULL, &count_ext, available) == VK_SUCCESS) {
+        const char *needed[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME};
+        for (unsigned k=0;k<info->enabledExtensionCount;k++) names[k]=info->ppEnabledExtensionNames[k];
+        d->dma = 1;
+        for (int n=0;n<2;n++) {
+            unsigned k=0;
+            while (k<count_ext && strcmp(available[k].extensionName,needed[n])) ++k;
+            if (k==count_ext) { d->dma=0; break; }
+            for (k=0;k<enhanced.enabledExtensionCount && strcmp(names[k],needed[n]);k++) {}
+            if (k==enhanced.enabledExtensionCount) names[enhanced.enabledExtensionCount++]=needed[n];
+        }
+        enhanced.ppEnabledExtensionNames=names;
+        if (d->dma) info=&enhanced;
+    }
+#endif
     VkResult r = create(phy, info, a, out);
     if (r) { free(d); return r; }
     d->handle = *out;
@@ -205,11 +274,27 @@ static VkResult CreateDevice(VkPhysicalDevice phy, const VkDeviceCreateInfo *inf
     return r;
 }
 
+// Two originals alternate normally. A third keeps readback running even
+// when the worker still owns an older image. Each output bank holds up to 4x.
+enum { ORIGINAL_SLOTS = 3, BATCH_SLOTS = 3, STAGING_SLOTS = ORIGINAL_SLOTS + 2 * BATCH_SLOTS };
+
+typedef struct {
+    uint64_t start, stable_since, interval, cost;
+    unsigned expected[3], delivered[3], slot, filled;
+} RateWindow;
+
+typedef struct {
+    uint64_t retry_at;
+    unsigned drops;
+} RateBackoff;
+
 static struct {
     Device *owner;
     VkSwapchainKHR chain;
     VkQueue queue;
-    VkExtent2D size;
+    VkExtent2D size, flow;
+    unsigned pending_percent;
+    uint64_t resize_at;
     int bgra;
     VkImage images[32];
     uint32_t count;
@@ -221,14 +306,24 @@ static struct {
     VkBuffer buffer;
     VkDeviceMemory memory;
     void *mapped;
+#ifdef DECKY_HYBRID
+    int exported;
+#endif
     int running;
-    uint64_t poll_at, retry_at, raise_at;
-    unsigned failures, healthy, pressure, fault_count;
-    int target, rate, observed;
+    uint64_t poll_at, retry_at;
+    unsigned failures, fault_count;
+    int target, rate, observed, fixed;
+    RateWindow rates;
+    RateBackoff backoff[5]; // Indexed by the multiplier that failed.
     uint64_t serial, last_input;
+    unsigned previous_slot, worker_slot;
     VkDeviceSize bytes;
     unsigned missed, unpaired, late;
-    uint64_t window_start;
+    uint64_t window_start, readback_ns, worker_ns;
+    unsigned completed;
+#ifndef DECKY_HYBRID
+    unsigned extended_sent, spare_retries, spare_saved;
+#endif
     unsigned inputs, outputs;
     int connected;
     unsigned presented;
@@ -252,6 +347,9 @@ static void publish_status(const char *state, uint64_t now, double seconds) {
     int fd = openat(dir,tmp,O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
     if (fd>=0) {
         const char *model = "3.1";
+#ifdef DECKY_HYBRID
+        if (model4()) model = "4";
+#endif
         int written=dprintf(fd,"{\"state\":\"%s\",\"model\":\"%s\",\"pid\":%d,\"time_ns\":%llu,"
             "\"target\":%d,\"rate\":%d,\"inputs\":%u,\"generated\":%u,\"elapsed_ms\":%u}\n",
             state,model,(int)getpid(),(unsigned long long)now,ctx.target,ctx.rate,
@@ -365,8 +463,21 @@ static int prepare(Device *d, VkSwapchainKHR chain, VkExtent2D size, int bgra) {
     for (unsigned j = 0; j < ctx.count; ++j)
         if (VK(d, CreateSemaphore)(dev, &sem, NULL, &ctx.uploaded[j])) return 0;
     VkBufferCreateInfo buf = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = 8 * ctx.bytes, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-    if (VK(d, CreateBuffer)(dev, &buf, NULL, &ctx.buffer)) return 0;
+        .size = STAGING_SLOTS * ctx.bytes, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+#ifdef DECKY_HYBRID
+    VkExternalMemoryBufferCreateInfo external = {.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+    VkExportMemoryAllocateInfo export = {.sType=VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+        .handleTypes=external.handleTypes};
+    if (d->dma && VK(d, GetMemoryFdKHR)) buf.pNext=&external;
+retry_buffer:
+#endif
+    if (VK(d, CreateBuffer)(dev, &buf, NULL, &ctx.buffer)) {
+#ifdef DECKY_HYBRID
+        if (buf.pNext) { buf.pNext=NULL; goto retry_buffer; }
+#endif
+        return 0;
+    }
     VkMemoryRequirements req;
     VK(d, GetBufferMemoryRequirements)(dev, ctx.buffer, &req);
     unsigned flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -377,10 +488,26 @@ static int prepare(Device *d, VkSwapchainKHR chain, VkExtent2D size, int bgra) {
         if (!(req.memoryTypeBits & (1u << m)) || (d->memory.memoryTypes[m].propertyFlags & flags) != flags) continue;
         VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .allocationSize = req.size, .memoryTypeIndex = m};
-        return !VK(d, AllocateMemory)(dev, &alloc, NULL, &ctx.memory)
-            && !VK(d, BindBufferMemory)(dev, ctx.buffer, ctx.memory, 0)
+#ifdef DECKY_HYBRID
+        // Uncached mappings are too slow for CPU resampling.
+        if (buf.pNext && pass) break;
+        if (buf.pNext) alloc.pNext=&export;
+#endif
+        if (VK(d, AllocateMemory)(dev, &alloc, NULL, &ctx.memory)) continue;
+#ifdef DECKY_HYBRID
+        ctx.exported=buf.pNext!=NULL;
+#endif
+        return !VK(d, BindBufferMemory)(dev, ctx.buffer, ctx.memory, 0)
             && !VK(d, MapMemory)(dev, ctx.memory, 0, req.size, 0, &ctx.mapped);
     }
+#ifdef DECKY_HYBRID
+    if (buf.pNext) {
+        VK(d, DestroyBuffer)(dev, ctx.buffer, NULL);
+        ctx.buffer=VK_NULL_HANDLE;
+        buf.pNext=NULL;
+        goto retry_buffer;
+    }
+#endif
     return 0;
 }
 
@@ -424,8 +551,16 @@ static VkResult CreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR 
     if (eligible) {
         ci.imageUsage |= transfers;
         unsigned limit = caps.maxImageCount && caps.maxImageCount < 8 ? caps.maxImageCount : 8;
-        if (!opts.preserve && ci.minImageCount < limit)
-            ci.minImageCount += limit - ci.minImageCount >= 4 ? 4 : limit - ci.minImageCount;
+        unsigned extra=4;
+#ifndef DECKY_HYBRID
+        // A FIFO batch can need two or three spare images before the game
+        // presents its own. Keep the driver's maximum and the user's opt-out.
+        if (opts.fifo && opts.multiplier>=3) extra=5;
+#endif
+        if (!opts.preserve && ci.minImageCount < limit) {
+            unsigned room=limit-ci.minImageCount;
+            ci.minImageCount+=room<extra?room:extra;
+        }
         const VkSwapchainPresentModesCreateInfoEXT *modes =
             find_info(ci.pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT);
         if (opts.fifo && !modes) ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
@@ -506,10 +641,10 @@ static VkResult transfer(Device *d, VkImage image, const VkPresentInfoKHR *input
         for (unsigned j = 0; j < submit.waitSemaphoreCount; ++j) stages[j] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     } else {
         stages[0] = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        // Slots 0/1 restore the previous original to the game's own acquired
+        // Original slots restore the previous frame to the game's own acquired
         // image. Its acquire was already synchronized by the readback.
         submit.signalSemaphoreCount = 1;
-        submit.waitSemaphoreCount = slot >= 2;
+        submit.waitSemaphoreCount = slot >= ORIGINAL_SLOTS;
         submit.pWaitSemaphores = &ctx.acquired;
         submit.pWaitDstStageMask = stages;
         submit.pSignalSemaphores = &ctx.uploaded[index];
@@ -547,11 +682,10 @@ static void mark_frame(Batch *batch, VkPresentInfoKHR *frame, const LSFGVKPresen
     frame->pNext = &batch->tag[j];
 }
 
-static void set_rate(int rate, const char *reason, uint64_t now) {
+static void set_rate(int rate, const char *reason) {
     ctx.rate = rate;
     ctx.sample_state = NULL;
-    ctx.pressure = ctx.healthy = 0;
-    ctx.raise_at = now + 10000000000ULL;
+    ctx.rates = (RateWindow){0};
     char line[144];
     snprintf(line, sizeof line, "NPU %dx (requested %dx): %s", rate, ctx.target, reason);
     fg_log(line);
@@ -564,54 +698,139 @@ static void retry(const char *reason, uint64_t now) {
     ctx.running = 0;
     if (ctx.failures < 5) ++ctx.failures;
     ctx.retry_at = now + (1000000000ULL << (ctx.failures - 1));
-    set_rate(2, reason, now);
+    set_rate(ctx.fixed ? ctx.target : 2, reason);
 }
 
-static void adapt(uint64_t elapsed, int shortfall, uint64_t now) {
-    // Target a 30 Hz source while sharing. Ignore isolated scheduling spikes.
-    int shared = enabled("VELA_NPU") || enabled("VELA_NPUSR");
-    uint64_t budget = shared ? 33333333ULL : 50000000ULL;
-    if (shortfall || elapsed > budget) {
-        ctx.healthy = 0;
-        ctx.pressure += shortfall ? 3 : 1;
-        if (ctx.pressure >= 12 && ctx.rate > 2)
-            set_rate(ctx.rate - 1, shortfall ? "missed output deadline" : "generation over budget", now);
-        if (ctx.pressure > 12) ctx.pressure = 12;
-    } else {
-        if (ctx.pressure) --ctx.pressure;
-        if (++ctx.healthy >= 60) {
-            ctx.failures = 0;
-            if (ctx.rate < ctx.target && now >= ctx.raise_at && elapsed < budget * 4 / 5)
-                set_rate(ctx.rate + 1, "load recovered", now);
+// Smooth short-term jitter and limit the influence of isolated stalls.
+static uint64_t smooth_time(uint64_t mean, uint64_t sample) {
+    if (!mean) return sample;
+    if (sample > 2 * mean) sample = 2 * mean;
+    return (15 * mean + sample) / 16;
+}
+
+static void adapt(uint64_t interval, uint64_t elapsed, unsigned sent, uint64_t now) {
+    RateWindow *w = &ctx.rates;
+    if (!w->start) {
+        // The first answer after a rate change belongs to the old rate.
+        w->start = w->stable_since = now;
+        return;
+    }
+    unsigned i = w->slot, want = ctx.rate - 1;
+    w->interval = smooth_time(w->interval, interval);
+    if (sent == want && elapsed) w->cost = smooth_time(w->cost, elapsed);
+    w->expected[i] += want;
+    w->delivered[i] += sent;
+    if (now - w->start < 1000000000ULL) return;
+
+    if (w->delivered[i] * 100 < w->expected[i] * 95) w->stable_since = now;
+    if (now - w->stable_since >= 2000000000ULL) ctx.failures = 0;
+    if (w->filled < 3) ++w->filled;
+    if (!ctx.fixed && w->filled == 3) {
+        RateBackoff *current = &ctx.backoff[ctx.rate];
+        if (now - w->stable_since >= 10000000000ULL)
+            *current = (RateBackoff){0};
+        unsigned expected = 0, delivered = 0;
+        for (unsigned j = 0; j < 3; ++j) {
+            expected += w->expected[j];
+            delivered += w->delivered[j];
+        }
+        // Count each requested intermediate once, including partial batches.
+        // A slow job that still delivered its frames carries no penalty.
+        if (ctx.rate > 2 && delivered * 10 < expected * 7) {
+            // A cheap lower rate can repeatedly overestimate the headroom
+            // for a higher one. Back off only that step until it proves stable.
+            static const unsigned delay[] = {10, 60, 120, 240};
+            unsigned seconds = delay[current->drops];
+            if (current->drops + 1 < sizeof delay / sizeof delay[0]) ++current->drops;
+            current->retry_at = now + seconds * 1000000000ULL;
+            char reason[112];
+            snprintf(reason, sizeof reason, "3s delivery %u/%u, source interval %.2f ms, retry %dx in >=%us",
+                     delivered, expected, w->interval / 1e6, ctx.rate, seconds);
+            set_rate(ctx.rate - 1, reason);
+            return;
+        }
+        // Estimate one extra generated frame from the current full batch.
+        // Leave 5% headroom relative to the actual source interval.
+        uint64_t next_cost = w->cost + w->cost / want;
+        if (ctx.rate < ctx.target && now - w->stable_since >= 10000000000ULL &&
+            now >= ctx.backoff[ctx.rate + 1].retry_at &&
+            w->cost && next_cost * 100 <= w->interval * 95) {
+            set_rate(ctx.rate + 1, "stable delivery with time to spare");
+            return;
         }
     }
+    w->start = now;
+    w->slot = (i + 1) % 3;
+    w->expected[w->slot] = w->delivered[w->slot] = 0;
 }
 
 static VkResult interpolate(Device *d, VkPresentInfoKHR *real, Batch *batch, const LSFGVKPresentQuery *query) {
-    // Cache pixels, never a swapchain image or the application's pNext.
-    // Slots 0/1 alternate originals. Slots 2..4 and 5..7 alternate batches.
+    // Never write the previous original or the most recently accepted input.
+    // On a timeout the latter stays pinned for as many frames as necessary.
     uint64_t now = now_ns();
-    unsigned current = ++ctx.serial & 1, previous = current ^ 1;
+    unsigned previous = ctx.previous_slot, current = 0;
+    while (current == previous || current == ctx.worker_slot) ++current;
     uint32_t original = real->pImageIndices[0];
     VkResult r = transfer(d, ctx.images[original], real, original, current);
     if (r) return r;
+    ctx.readback_ns += now_ns() - now;
+    ctx.previous_slot = current;
     real->waitSemaphoreCount = 0;
     real->pWaitSemaphores = NULL;
     unsigned char *base = ctx.mapped;
     uint64_t duration = 0;
+    // Output banks alternate by frame ID, independently of input slots.
+    // fg_exchange only returns results from the immediately preceding ID.
+    unsigned bank = ++ctx.serial & 1;
+    // At 2x use a single 5 ms allowance for the worker and first FIFO image.
+    // Only borrow from acquisition after a successful, low-contention window.
+    void fg_lend_fifo(int);
+#ifdef DECKY_HYBRID
+    int lend=ctx.fifo && ctx.rate==2 && ctx.serial>3 && !ctx.unavailable &&
+             ctx.completed && ctx.worker_ns/ctx.completed <= 35000000ULL &&
+             now-ctx.last_input >= 20000000ULL && now-ctx.last_input < 50000000ULL;
+#else
+    // Tier 2 has no GPU synthesis. When the mean cost is close to the
+    // source interval, a short scheduling delay can otherwise break the pair.
+    uint64_t period=now-ctx.last_input;
+    int lend=ctx.fifo && ctx.rate==2 && ctx.serial>3 && !ctx.unavailable &&
+             period>=13000000ULL && period<35000000ULL && ctx.completed &&
+             ctx.worker_ns/ctx.completed <= period+3000000ULL;
+#endif
+    uint64_t wait_start=lend?now_ns():0;
+    fg_lend_fifo(lend);
     int generated = fg_exchange(base + ctx.bytes * current,
-        base + ctx.bytes * (2 + 3 * current), ctx.bgra, ctx.rate - 1, ctx.serial, &duration);
+        base + ctx.bytes * (ORIGINAL_SLOTS + BATCH_SLOTS * bank),
+        ctx.bgra, ctx.rate - 1, ctx.serial, &duration);
+    if (generated >= 0) {
+        ctx.worker_slot = current;
+        if (duration) { ctx.worker_ns += duration; ++ctx.completed; }
+    }
+#ifndef DECKY_HYBRID
+    // The worker can promote a queued 2x input while we read back the
+    // next frame. Protect both possible inputs until the next exchange.
+    if (generated == -3) {
+        ctx.worker_slot = previous;
+        generated = -2;
+    }
+#endif
     if (generated == -2) ++ctx.late;
     if (generated == -1) {
         retry("DSP failure, retry scheduled", now_ns());
         return VK_SUCCESS;
     }
-    int reset = !ctx.last_input || now - ctx.last_input > 200000000ULL;
+    uint64_t interval = now - ctx.last_input;
+    int reset = !ctx.last_input || interval > 200000000ULL;
     ctx.last_input = now;
     if (reset) {
+        ctx.rates = (RateWindow){0};
         ctx.window_start = now;
+        ctx.readback_ns = ctx.worker_ns = ctx.completed = 0;
         ctx.inputs = ctx.outputs = ctx.late = ctx.unavailable = 0;
         ctx.unpaired = 1;
+#ifndef DECKY_HYBRID
+        ctx.extended_sent=ctx.spare_retries=ctx.spare_saved=0;
+#endif
         return VK_SUCCESS;
     }
     if (ctx.unpaired) {
@@ -619,26 +838,56 @@ static VkResult interpolate(Device *d, VkPresentInfoKHR *real, Batch *batch, con
         ctx.unpaired = 0;
     }
     if (generated < 0 || generated >= ctx.rate) generated = 0;
+#ifndef DECKY_HYBRID
+    uint64_t remaining=ctx.fifo && generated>1 ? 2000000ULL : 0;
+#endif
     for (int j = 0; j < generated; ++j) {
         // The previous upload must finish before writing the same staging memory.
         if ((r = finish_copy(d))) return r;
         uint32_t index;
-        // Allow a small margin for a FIFO image retiring near vblank.
-        // Bound the whole batch to one wait, including at 3x/4x.
+        // The first acquisition can use the full FIFO allowance. Later
+        // timestamps try a nonblocking acquisition before using any balance.
         uint64_t grace = ctx.fifo && !j ? 2000000ULL : 0;
+        if (lend && grace) {
+            uint64_t used=now_ns()-wait_start;
+            if (used>3000000ULL) grace=used>=5000000ULL?0:5000000ULL-used;
+        }
+#ifndef DECKY_HYBRID
+        uint64_t start=remaining?now_ns():0;
+        int retried=0;
+#endif
         r = VK(d, AcquireNextImageKHR)(d->handle, ctx.chain, grace, ctx.acquired, VK_NULL_HANDLE, &index);
+#ifndef DECKY_HYBRID
+        if (remaining) {
+            uint64_t before=remaining, spent=now_ns()-start;
+            remaining=spent<remaining?remaining-spent:0;
+            if (j && remaining && (r==VK_NOT_READY || r==VK_TIMEOUT)) {
+                // An unsuccessful acquire leaves its semaphore unsignaled.
+                retried=1;
+                ++ctx.spare_retries;
+                r=VK(d, AcquireNextImageKHR)(d->handle,ctx.chain,remaining,ctx.acquired,VK_NULL_HANDLE,&index);
+                spent=now_ns()-start;
+                remaining=spent<before?before-spent:0;
+            }
+        }
+#endif
         if (r == VK_NOT_READY || r == VK_TIMEOUT) {
             if (++ctx.unavailable % 100 == 1) fg_log("No spare image, skipping remaining frames");
             break;
         }
         if (r < 0) return r;
-        if ((r = transfer(d, ctx.images[index], NULL, index, 2 + previous * 3 + j))) return r;
+        unsigned slot = ORIGINAL_SLOTS + (bank ^ 1) * BATCH_SLOTS + j;
+        if ((r = transfer(d, ctx.images[index], NULL, index, slot))) return r;
         VkPresentInfoKHR mid = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1,
             .pSwapchains = &ctx.chain, .pImageIndices = &index, .waitSemaphoreCount = 1,
             .pWaitSemaphores = &ctx.uploaded[index]};
         mark_frame(batch, &mid, query);
         r = VK(d, QueuePresentKHR)(ctx.queue, &mid);
         if (r < 0) return r;
+#ifndef DECKY_HYBRID
+        if (retried) ++ctx.spare_saved;
+        if (lend && grace<2000000ULL) ++ctx.extended_sent;
+#endif
         ++batch->sent;
     }
     // Always present the application's own image with its original ID,
@@ -653,14 +902,23 @@ static VkResult interpolate(Device *d, VkPresentInfoKHR *real, Batch *batch, con
     ctx.outputs += batch->sent + 1;
     if (ctx.inputs == 120) {
         double seconds = (now - ctx.window_start) / 1e9;
-        char stats[180];
-        snprintf(stats, sizeof stats, "paired window: %.1f source fps, %.1f submitted fps, %u DSP busy, %u spare misses",
-                 ctx.inputs / seconds, ctx.outputs / seconds, ctx.late, ctx.unavailable);
+        char stats[224];
+        snprintf(stats, sizeof stats, "paired window: %.1f source fps, %.1f submitted fps, %u DSP busy, %u spare misses, "
+                 "avg readback %.2f ms, avg worker %.2f ms",
+                 ctx.inputs / seconds, ctx.outputs / seconds, ctx.late, ctx.unavailable,
+                 ctx.readback_ns / 1e6 / ctx.inputs, ctx.completed ? ctx.worker_ns / 1e6 / ctx.completed : 0.);
+#ifndef DECKY_HYBRID
+        size_t used=strlen(stats);
+        snprintf(stats+used,sizeof stats-used,", %u submitted after 3ms, spare retries %u/%u submitted",
+                 ctx.extended_sent,ctx.spare_saved,ctx.spare_retries);
+        ctx.extended_sent=ctx.spare_retries=ctx.spare_saved=0;
+#endif
         fg_log(stats);
+        ctx.readback_ns = ctx.worker_ns = ctx.completed = 0;
         ctx.inputs = ctx.outputs = ctx.late = ctx.unavailable = 0;
         ctx.window_start = now;
     }
-    if (ctx.serial > 3) adapt(duration, batch->sent + 1 < (unsigned)ctx.rate, now_ns());
+    if (ctx.serial > 3) adapt(interval, duration, batch->sent, now);
     return VK_SUCCESS;
 }
 
@@ -668,12 +926,15 @@ static int active(void) {
     uint64_t now = now_ns();
     if (now >= ctx.poll_at) {
         ctx.poll_at = now + 200000000;
-        int requested = profile_multiplier(getenv("LSFGVK_CONFIG"), getenv("SteamAppId"));
-        if (requested != ctx.target) {
+        Options opts = options();
+        int requested = opts.multiplier;
+        if (requested != ctx.target || opts.fixed != ctx.fixed) {
+            memset(ctx.backoff, 0, sizeof ctx.backoff);
+            ctx.fixed = opts.fixed;
             ctx.target = requested;
             ctx.failures = 0;
             ctx.retry_at = 0;
-            if (requested >= 2) set_rate(requested, "profile", now);
+            if (requested >= 2) set_rate(requested, ctx.fixed ? "fixed profile" : "automatic profile");
             else {
                 if (ctx.running) { fg_async_stop(); fg_close(); }
                 ctx.running = 0;
@@ -681,6 +942,23 @@ static int active(void) {
             }
         }
         if (ctx.target < 2) return 0;
+        // Opening a different flow size rebuilds the motion history. Keep
+        // presenting with the old size while the slider is moving.
+        if (opts.flow_percent != ctx.pending_percent) {
+            ctx.pending_percent = opts.flow_percent;
+            ctx.resize_at = now + 500000000ULL;
+        }
+        VkExtent2D flow = flow_extent(ctx.size, opts.flow_percent);
+        if (ctx.running && now >= ctx.resize_at &&
+            (ctx.flow.width != flow.width || ctx.flow.height != flow.height)) {
+            fg_async_stop();
+            fg_close();
+            ctx.running = 0;
+            ctx.failures = 0;
+            ctx.retry_at = 0;
+            ctx.sample_state = NULL;
+            fg_log("Flow scale changed, restarting NPU session");
+        }
         unsigned faults = ctx.fault_count;
         int conflict = vela_conflict(&faults);
         int trouble = ctx.observed && faults > ctx.fault_count;
@@ -691,12 +969,25 @@ static int active(void) {
             return 0;
         }
         if (!ctx.running && now >= ctx.retry_at) {
-            if (!fg_open(ctx.size.width, ctx.size.height) || !fg_async_start(ctx.size.width, ctx.size.height)) {
+#ifdef DECKY_HYBRID
+            void hybrid_buffer(void *, int);
+            int fd=-1;
+            if (ctx.exported) {
+                VkMemoryGetFdInfoKHR info={.sType=VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+                    .memory=ctx.memory,.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+                if (VK(ctx.owner, GetMemoryFdKHR)(ctx.owner->handle,&info,&fd)) fd=-1;
+            }
+            hybrid_buffer(ctx.mapped,fd);
+#endif
+            if (!fg_open(ctx.size.width, ctx.size.height, flow.width, flow.height) ||
+                !fg_async_start(ctx.size.width, ctx.size.height)) {
                 retry("buffer setup failed, retry scheduled", now);
                 return 0;
             }
+            ctx.flow = flow;
             ctx.connected = 0;
             ctx.serial = ctx.last_input = ctx.window_start = 0;
+            ctx.previous_slot = ctx.worker_slot = 0;
             ctx.inputs = ctx.outputs = ctx.late = ctx.unavailable = 0;
             ctx.running = 1;
             fg_log("NPU session starting");
@@ -706,6 +997,9 @@ static int active(void) {
     int ready = ctx.running ? fg_ready() : 0;
     if (ready > 0) ctx.connected = 1;
     if (ready < 0) {
+#ifdef DECKY_HYBRID
+        ctx.exported=0; // retry through sealed memfd if the driver refused sharing
+#endif
         retry("host unavailable, retry scheduled", now);
         return 0;
     }

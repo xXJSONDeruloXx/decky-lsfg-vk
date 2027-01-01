@@ -19,7 +19,7 @@ def read_hexagon_status(home, appid):
             sample = json.loads(os.read(fd, 1024))
         finally:
             os.close(fd)
-        if not isinstance(sample, dict) or sample.get("model") != "3.1":
+        if not isinstance(sample, dict) or sample.get("model") not in ("3.1", "4"):
             return idle
         state = sample["state"]
         if state not in ("active", "ready", "off", "starting", "waiting"):

@@ -30,6 +30,7 @@ export function GameConfigurationControls({
   const [npu, setNpu] = useState(false);
   const arm64 = useCapabilities()?.hexagon_arm64 === true;
   const appId = workaroundTarget?.appid;
+  const npuEnabled = Boolean(arm64 && appId && npu);
   // Now Playing hides the workarounds editor but uses the same per-game limit.
   useEffect(() => {
     if (!arm64 || showWorkarounds || !appId) return;
@@ -49,13 +50,13 @@ export function GameConfigurationControls({
         <HexagonStatusPanel key={appId} appId={appId} enabled={npu} />
       )}
       <FpsMultiplierControl
-        npu={Boolean(arm64 && workaroundTarget && npu)}
+        npu={npuEnabled}
         config={config}
         onConfigChange={onConfigChange}
         autoFocus={autoFocusFpsMultiplier}
         onAutoFocus={onFpsMultiplierFocused}
       />
-      <ConfigurationSection config={config} onConfigChange={onConfigChange} />
+      <ConfigurationSection config={config} onConfigChange={onConfigChange} npu={npuEnabled} />
       {showWorkarounds && workaroundTarget && (
         <WorkaroundsSection
           onNpuChange={setNpu}

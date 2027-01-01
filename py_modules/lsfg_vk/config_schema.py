@@ -1,6 +1,7 @@
 """Small adapter for the upstream lsfg-vk v2 configuration format."""
 
 import json
+import re
 import tomllib
 from typing import Any, Dict, TypedDict
 
@@ -22,6 +23,8 @@ PROFILE_DEFAULTS: Dict[str, Any] = {
     "active_in": [],
     "pacing_mode": "vsync",
     "multiplier": 2,
+    "hexagon_auto": True,
+    "hexagon_mode": "tier2",
     "flow_scale": 0.8,
     "performance_mode": False,
     "override_present_mode": True,
@@ -32,6 +35,9 @@ PROFILE_DEFAULTS: Dict[str, Any] = {
 }
 GLOBAL_DEFAULTS: Dict[str, Any] = {"dll": "", "no_fp16": False, "debug_log": False}
 DEBUG_LOG_FILE = "~/.local/state/lsfg-vk/lsfg-vk.log"
+# lsfg-vk rejects unknown TOML keys. Keep the Decky-only override in the
+# matching profile as a comment so a GPU fallback can read the same file.
+FIXED_RATE_MARKER = "# decky: hexagon_auto = false"
 
 MODELS = ("default", "lsfg-4.0", "lsfg-3.1")
 COLOR_SPACES = ("srgb", "hdr10", "scrgb", "dcip3")
@@ -99,6 +105,7 @@ class ConfigurationManager:
             raise ValueError("flow_scale must be between 0.25 and 1.0")
         for name, allowed in (
             ("model", MODELS),
+            ("hexagon_mode", ("tier2", "hybrid31", "hybrid4")),
             ("color_space", COLOR_SPACES),
             ("transfer_function", TRANSFER_FUNCTIONS),
         ):
@@ -109,6 +116,7 @@ class ConfigurationManager:
             "no_fp16",
             "debug_log",
             "performance_mode",
+            "hexagon_auto",
             "override_present_mode",
             "preserve_swapchain_image_count",
         ):
@@ -141,6 +149,10 @@ class ConfigurationManager:
                 f"preserve_swapchain_image_count = {_toml_value(config['preserve_swapchain_image_count'])}",
             ])
             if layer_v21:
+                if config["hexagon_mode"] != "tier2":
+                    lines.append(f"# decky: hexagon_mode = {_toml_value(config['hexagon_mode'])}")
+                if not config["hexagon_auto"]:
+                    lines.append(FIXED_RATE_MARKER)
                 lines.extend(
                     f"{key} = {_toml_value(config[key])}"
                     for key in V21_PROFILE_KEYS
@@ -150,6 +162,8 @@ class ConfigurationManager:
 
     @staticmethod
     def parse_toml_content_multi_profile(content: str) -> ProfileData:
+        content = re.sub(r"(?m)^" + re.escape(FIXED_RATE_MARKER) + r"\r?$", "hexagon_auto = false", content)
+        content = re.sub(r'(?m)^# decky: (hexagon_mode = "hybrid(?:31|4)")\r?$', r"\1", content)
         data = tomllib.loads(content)
         version = data.get("version")
         if version != 2:

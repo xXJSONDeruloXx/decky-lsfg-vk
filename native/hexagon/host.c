@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Steam Runtime can submit DMA buffers but cannot establish the Armada DSP
 // session. Keep the upstream service on the host, as the launching user.
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "lsfg_npu_local.h"
 #include <fcntl.h>
 #include <poll.h>
@@ -30,6 +32,9 @@ static int same_user(int sock) {
 }
 
 #ifdef PROBE
+#ifdef DECKY_HYBRID
+#include "hybrid/service.h"
+#else
 static void handoff(int sock, const lsfg_npu_local_config *config) {
     if (!same_user(sock)) return;
     int fd = lsfg_npu_local_connect(config);
@@ -57,6 +62,8 @@ static void serve(int listener, pid_t game, const lsfg_npu_local_config *config)
         close(client);
     }
 }
+
+#endif
 
 int launch_game(char **args, const lsfg_npu_local_config *config) {
     char path[256];
@@ -95,6 +102,16 @@ fail:
     if (sock >= 0) close(sock);
     unlink(name);
     rmdir(path);
+    return -1;
+}
+#elif defined(DECKY_HYBRID)
+int hybrid_connect(void) {
+    struct sockaddr_un addr = {0};
+    if (!address(&addr, getenv("DECKY_FG_SOCKET"))) return -1;
+    int sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (sock < 0) return -1;
+    if (!connect(sock, (void *)&addr, sizeof addr) && same_user(sock)) return sock;
+    close(sock);
     return -1;
 }
 #else
