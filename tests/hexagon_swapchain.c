@@ -7,14 +7,23 @@
 #include <assert.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <time.h>
+#include <stdint.h>
+
+static uint64_t simulated_ns;
+static int test_clock(int id, struct timespec *ts) {
+    if (!simulated_ns) return clock_gettime(id, ts);
+    ts->tv_sec = simulated_ns / 1000000000ULL;
+    ts->tv_nsec = simulated_ns % 1000000000ULL;
+    return 0;
+}
+#define clock_gettime test_clock
 #include "../native/hexagon/layer.c"
 
 static int lending;
 static uint64_t image_wait;
 void fg_lend_fifo(int enable) { lending=enable; }
-#ifdef DECKY_HYBRID
 void hybrid_buffer(void *p,int fd) { assert(fd==-1); }
-#endif
 static int sessions, opens;
 static unsigned flow_w, flow_h;
 int fg_open(unsigned w, unsigned h, unsigned fw, unsigned fh) {
@@ -24,16 +33,24 @@ int fg_open(unsigned w, unsigned h, unsigned fw, unsigned fh) {
     return 1;
 }
 int fg_ready(void) { return sessions; }
-static unsigned source, extra, displayed[64], shown, fail, ordinal, late;
+static unsigned source, extra, displayed[2048], shown, fail, ordinal, late;
 static unsigned prev, ready;
 static const unsigned *borrowed;
 static unsigned borrowed_value;
 static uint64_t borrowed_id;
+#ifndef DECKY_HYBRID
+unsigned fg_hvx_threads(void) { return 4; }
+static int selected;
+void fg_select_hybrid(int enable) { assert(!sessions); selected=enable; }
+#endif
 void fg_close(void) { assert(sessions == 1); --sessions; }
 int fg_async_start(unsigned w, unsigned h) { prev = ready = 0; return 1; }
 void fg_async_stop(void) { borrowed = NULL; }
 int fg_exchange(const void *p, void *out, int b, int n, uint64_t id, uint64_t *duration) {
-    if (lending) usleep(4000);
+    if (lending) {
+        if (simulated_ns) simulated_ns+=4000000;
+        else usleep(4000);
+    }
     if (borrowed) assert(*borrowed == borrowed_value);
     assert((const unsigned *)p >= (unsigned *)ctx.mapped);
     assert((const unsigned *)p < (unsigned *)ctx.mapped + ORIGINAL_SLOTS);
@@ -113,7 +130,9 @@ static void write_image(VkCommandBuffer c, VkBuffer buf, VkImage image, VkImageL
            (char *)ctx.mapped + region->bufferOffset, sizeof source);
 }
 static VkResult submit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence fence) {
-    assert(n == 1 && fence && fence == ctx.copied);
+    assert(n==1 && fence);
+    assert(fence==(!si->signalSemaphoreCount ? ctx.read_done :
+        *si->pSignalSemaphores==ctx.uploaded[0] ? ctx.restored : ctx.copied));
     if (si->signalSemaphoreCount) {
         if (*si->pSignalSemaphores == ctx.uploaded[0]) {
             assert(!si->waitSemaphoreCount);
@@ -156,36 +175,137 @@ static PFN_vkVoidFunction next(VkDevice dev, const char *name) {
 
 static VkResult init(VkDevice dev, void *handle) { (void)dev; (void)handle; abort(); }
 
+static uint64_t cycle_ns;
+static VKAPI_ATTR VkResult VKAPI_CALL refresh_cycle(VkDevice device, VkSwapchainKHR swap, VkRefreshCycleDurationGOOGLE *cycle) {
+    cycle->refreshDuration=cycle_ns;
+    return VK_SUCCESS;
+}
+
+static void check_cadence(void) {
+    DisplayClock clock={0};
+    DisplaySlot a={0}, b={0};
+    uint64_t start=1000000000ULL;
+    char modes[]="/tmp/decky-test-XXXXXX";
+    int fd=mkstemp(modes);
+    assert(fd>=0);
+    FILE *log=fdopen(fd,"w");
+    assert(log);
+    setenv("DECKY_FG_MODE_LOG",modes,1);
+    setenv("DECKY_FG_REFRESH_HZ","144",1);
+    DisplayClock live={0};
+    assert(display_begin(&live,120,start,NULL,NULL,0,1,NULL)==120 && live.hz==144);
+    fprintf(log,"OnOutputMode: output: 1920 x 1080 @ 119990 - 1\r\r\nOnOutputMode: output @ 60000 - 1");
+    fflush(log);
+    assert(display_begin(&live,120,start*2,NULL,NULL,0,1,NULL)==120 && live.hz==120);
+    fprintf(log,"\n");
+    fclose(log);
+    assert(display_begin(&live,120,start*3,NULL,NULL,0,1,NULL)==60);
+    unlink(modes);
+    assert(display_begin(&live,120,start*4,NULL,NULL,0,1,NULL)==120 && live.hz==144);
+    unsetenv("DECKY_FG_MODE_LOG");
+    unsetenv("DECKY_FG_REFRESH_HZ");
+    cycle_ns=11111111;
+    assert(display_begin(&clock,120,start,refresh_cycle,NULL,0,1,NULL)==90);
+    VkPresentInfoKHR frame={.swapchainCount=1};
+    display_schedule(&clock,&a,&frame,start,1);
+    assert(frame.pNext==&a.info && a.time.desiredPresentTime==start);
+    frame.pNext=NULL;
+    display_schedule(&clock,&b,&frame,start,1);
+    assert(b.time.desiredPresentTime==start+cycle_ns && display_capacity(&clock,4,start)==2);
+    cycle_ns=8333333;
+    assert(display_begin(&clock,120,start+1,refresh_cycle,NULL,0,1,&b.info)==90);
+    display_schedule(&clock,&a,&frame,start,1);
+    assert(clock.skip && frame.pNext==&b.info);
+    assert(display_begin(&clock,120,start*2,refresh_cycle,NULL,0,1,NULL)==120 && !clock.next);
+    clock.relative=(RelativeTiming){42,1};
+    clock.phase=1;
+    frame.pNext=NULL;
+    display_schedule(&clock,&a,&frame,start*2,1);
+    assert(frame.pNext==&a.times && clock.used==2 && a.ext.timeDomainId==42);
+    assert(a.ext.targetTimeDomainPresentStage==1 && a.ext.flags==3 && a.ext.targetTime==8333333 && a.times.pTimingInfos==&a.ext);
+    display_begin(&clock,120,start*2+1,refresh_cycle,NULL,0,1,&a.times);
+    display_schedule(&clock,&b,&frame,start*2+1,1);
+    assert(clock.skip && !clock.used && frame.pNext==&a.times);
+    DisplayClock trial={.relative={23,1},.fifo=1,.fps=60,.scheduled=1};
+    display_trial(&trial,start);
+    trial.submitted=58;
+    display_trial(&trial,2*start);
+    assert(trial.phase==1);
+    trial.submitted=20;
+    display_trial(&trial,2*start+600000000ULL);
+    assert(trial.phase==3);
+    Cadence split={0};
+    for(int j=1;j<=12;j++) plan_budget(&split,120,4,18000000,j*18000000ULL,2000000,60);
+    assert(split.source_ns==16000000 && split.loop_ns==18000000 && split.native_since);
+
+    const unsigned cases[][3] = {
+        // Source, target, expected output with unlimited worker throughput.
+        {30,90,90}, {40,90,90}, {15,60,60}, {24,60,60}, {30,60,60}, {40,60,60}, {45,60,60},
+        {59,60,60}, {60,60,60}, {90,60,90}, {24,120,96}, {30,120,120},
+        {40,120,120}, {45,120,120}, {50,120,120}, {60,120,120}, {90,120,120},
+        {120,120,120}, {144,120,144}
+    };
+    for (unsigned i=0; i<sizeof cases/sizeof cases[0]; ++i) {
+        unsigned fps=cases[i][0], target=cases[i][1], total=0;
+        Cadence c={0};
+        uint64_t now=0;
+        for (unsigned j=1; j<=fps*5; ++j) {
+            uint64_t t=j*1000000000ULL/fps;
+            unsigned want=plan_frames(&c,target,4,t-now,t);
+            assert(want<=3);
+            total+=1+want;
+            now=t;
+        }
+        assert(total==cases[i][2]*5);
+        assert(c.bypass==(fps>=target));
+    }
+    Cadence c={0};
+    // A cap limits each request. Restoring it never repays a backlog.
+    for (int j=1;j<=100;j++)
+        assert(plan_frames(&c,120,2,25000000,j*25000000ULL)==1);
+    assert(plan_frames(&c,120,4,25000000,2525000000ULL)==2);
+}
+
 static void check_rates(void) {
     const uint64_t ms = 1000000ULL;
     uint64_t now = ms;
+    ctx.target_fps=120;
+    ctx.target=4;
+    set_rate(4,"test");
+    for (int i=0;i<=20;i++) {
+        ctx.rates.busy[0]++;
+        adapt(50*ms,0,3,0,now+=50*ms);
+    }
+    assert(ctx.rate==3);
+    ctx.target_fps=0;
+    memset(ctx.backoff,0,sizeof ctx.backoff);
     ctx.target = 3;
     set_rate(3, "test");
-    adapt(50*ms, 0, 0, now);
+    adapt(50*ms, 0, ctx.rate - 1, 0, now);
     // At 20 FPS a 43ms batch is on time. Even four consecutive misses
     // and a full window at exactly 70% must not cause a reduction.
     for (int i = 0; i < 60; ++i)
-        adapt(50*ms, 43*ms, i % 20 < 6 ? 0 : 2, now += 50*ms);
+        adapt(50*ms, 43*ms, ctx.rate - 1, i % 20 < 6 ? 0 : 2, now += 50*ms);
     assert(ctx.rate == 3);
     for (int i = 0; i < 20; ++i)
-        adapt(50*ms, 43*ms, 1, now += 50*ms);
+        adapt(50*ms, 43*ms, ctx.rate - 1, 1, now += 50*ms);
     assert(ctx.rate == 2);
     // With a 25ms worker, 2x fits at 30 FPS but a 3x retry would not.
     for (int i = 0; i < 360; ++i)
-        adapt(33333333, 25*ms, 1, now += 33333333);
+        adapt(33333333, 25*ms, ctx.rate - 1, 1, now += 33333333);
     assert(ctx.rate == 2);
     for (int i = 0; i < 360; ++i)
-        adapt(33333333, (ctx.rate - 1) * 14*ms, ctx.rate - 1, now += 33333333);
+        adapt(33333333, (ctx.rate - 1) * 14*ms, ctx.rate - 1, ctx.rate - 1, now += 33333333);
     assert(ctx.rate == 3);
     set_rate(2, "test");
     for (int i = 0; i < 200; ++i)
-        adapt(50*ms, 21*ms, 1, now += 50*ms);
+        adapt(50*ms, 21*ms, ctx.rate - 1, 1, now += 50*ms);
     assert(ctx.rate == 2);
-    adapt(50*ms, 21*ms, 1, now += 50*ms);
+    adapt(50*ms, 21*ms, ctx.rate - 1, 1, now += 50*ms);
     assert(ctx.rate == 3);
     ctx.fixed = 1;
     for (int i = 0; i < 240; ++i)
-        adapt(50*ms, 80*ms, 0, now += 50*ms);
+        adapt(50*ms, 80*ms, ctx.rate - 1, 0, now += 50*ms);
     assert(ctx.rate == 3);
     memset(&ctx, 0, sizeof ctx);
 }
@@ -198,29 +318,145 @@ static void check_rate_backoff(void) {
     // Replay a failed 4x and repeated half-delivery at 3x. At 2x the
     // 15 ms worker always predicts enough headroom to try 3x again.
     while (ctx.rate == 4 && now < 5ULL * 1000000000)
-        adapt(frame, 0, 0, now += frame);
+        adapt(frame, 0, ctx.rate - 1, 0, now += frame);
     assert(ctx.rate == 3);
     const unsigned waits[] = {10, 60, 120, 240, 240};
     for (unsigned j = 0; j < sizeof waits / sizeof waits[0]; ++j) {
         for (int i = 0; i < 100 && ctx.rate == 3; ++i)
-            adapt(frame, 25000000, 1, now += frame);
+            adapt(frame, 25000000, ctx.rate - 1, 1, now += frame);
         assert(ctx.rate == 2);
         uint64_t until = now + waits[j] * 1000000000ULL;
         while (now + frame < until) {
-            adapt(frame, 15000000, 1, now += frame);
+            adapt(frame, 15000000, ctx.rate - 1, 1, now += frame);
             assert(ctx.rate == 2);
         }
         for (int i = 0; i < 60 && ctx.rate == 2; ++i)
-            adapt(frame, 15000000, 1, now += frame);
+            adapt(frame, 15000000, ctx.rate - 1, 1, now += frame);
         assert(ctx.rate == 3);
     }
     for (int i = 0; i < 330; ++i)
-        adapt(frame, 26000000, 2, now += frame);
+        adapt(frame, 26000000, ctx.rate - 1, 2, now += frame);
     assert(ctx.rate == 3 && !ctx.backoff[3].drops && ctx.backoff[4].drops == 1);
     memset(&ctx, 0, sizeof ctx);
 }
 
+#ifndef DECKY_HYBRID
+static void check_tier_budget(void) {
+    TierBudget guard={.restored_at=1000000000ULL};
+    tier_fallback(&guard,4000000000ULL,0);
+    assert(guard.short_returns==1);
+    guard.restored_at=14000000000ULL;
+    tier_fallback(&guard,15000000000ULL,0);
+    assert(guard.short_returns==2);
+    for (int i=1;i<=1200;i++)
+        assert(!tier_sample(&guard,1,1920*1080,1440*810,15000000000ULL+i*33333333ULL,33333333,1,0));
+    guard=(TierBudget){0};
+    tier_fallback(&guard,2000000000ULL,1);
+    assert(guard.short_returns==2);
+    assert(tier_cooldown(1)==5 && tier_cooldown(2)==10);
+    assert(tier_cooldown(3)==20 && tier_cooldown(4)==30 && tier_cooldown(5)==30);
+    TierMaps m={0};
+    assert(tier_map_failure(&m,FG_MAP_TIMEOUT,1)==0);
+    for (unsigned i=1;i<=5;i++)
+        assert(tier_map_failure(&m,FG_MAP_TIMEOUT,i+1)==30*(i>4 ? 4 : i));
+    m=(TierMaps){0};
+    for (unsigned i=1;i<=3;i++) {
+        assert(tier_map_failure(&m,FG_MAP_REFUSED,i)==30*i);
+        assert(m.until==i+i*30000000000ULL);
+    }
+    assert(!tier_map_failure(&m,FG_MAP_REFUSED,4) && m.until==UINT64_MAX);
+    // Exact threshold checks, including the first and further call floors.
+    const unsigned pixels=1920*1080;
+    TierIntervals history={41666667,41666667};
+    assert(tier_limit_burst(&history,124000000,60,3,2073600,1166400,4)==2);
+    assert(tier_limit_burst(&history,41666667,60,3,2073600,1166400,4)==2);
+    assert(tier_limit_burst(&history,41666667,60,2,2073600,1166400,4)==2);
+    assert(tier_limit_burst(&history,41666667,60,3,960*540,768*432,4)==3);
+    assert(tier_limit_burst(&history,66666667,60,3,2073600,1166400,4)==2);
+    assert(tier_limit_burst(&history,66666667,60,3,2073600,1166400,4)==3);
+    history=(TierIntervals){33333333,33333333};
+    assert(tier_limit_burst(&history,80000000,60,2,2073600,1166400,4)==2);
+    assert(tier_limit_burst(&history,33333333,120,3,2073600,1166400,4)==3);
+    const uint64_t work=tier2_cost(960*540,768*432,1,1,4);
+    assert(work==9080000ULL);
+    assert(tier2_cost(960*540,768*432,1,3,4)==24240000ULL);
+    assert(tier2_cost(pixels,pixels,1,1,4)==23360000ULL);
+    assert(tier2_cost(pixels,pixels,1,2,4)==42740000ULL);
+    assert(tier2_cost(pixels,pixels,1,1,2)==46360000ULL);
+    assert(tier2_cost(pixels,pixels,2,3,4)==33050000ULL);
+    uint64_t typical=tier2_cost(pixels,1536*864,1,1,4);
+    assert(typical>20700000 && typical<20900000);
+    for (int over=0;over<2;over++) {
+        TierBudget edge={0};
+        uint64_t dt=work*5/4-over;
+        int choice=KEEP_TIER;
+        for (int j=1;j<=60 && !choice;j++)
+            choice=tier_sample(&edge,0,960*540,768*432,j*dt,dt,1,0);
+        assert(choice==(over ? USE_HYBRID : KEEP_TIER));
+    }
+    // Exactly 75% cannot restore. A sustained lower load can.
+    TierBudget edge={0};
+    uint64_t t=0,dt=(work*4)/3;
+    for (int j=0;j<1000;j++) assert(!tier_sample(&edge,1,960*540,768*432,t+=dt,dt,1,0));
+    ++dt;
+    int restore=0;
+    for (int j=0;j<1000 && !restore;j++) restore=tier_sample(&edge,1,960*540,768*432,t+=dt,dt,1,0);
+    assert(restore==USE_DSP);
+    edge=(TierBudget){.strikes=4};
+    for (int j=0;j<1000;j++) assert(!tier_sample(&edge,0,pixels,0,t+=33333333,33333333,1,0));
+    assert(!edge.strikes);
+    TierBudget b={0};
+    uint64_t now=0;
+    unsigned full=1920*1080, flow=1440*810;
+    for (int i=0;i<40;i++)
+        assert(!tier_sample(&b,0,full,flow,now+=33333333,33333333,1,0));
+    b=(TierBudget){0};
+    int next=KEEP_TIER;
+    for (int i=0;i<20 && !next;i++)
+        next=tier_sample(&b,0,full,flow,now+=33333333,33333333,3,0);
+    assert(next==USE_HYBRID);
+    b=(TierBudget){.hz=120,.threads=4};
+    for (int i=0;i<19;i++)
+        next=tier_sample(&b,0,full,flow,now+=33333333,33333333,1,0);
+    assert(next==USE_HYBRID && b.period==16666666);
+    b=(TierBudget){.hz=60,.threads=4,.failed_load=610};
+    for (int i=0;i<600;i++)
+        assert(!tier_sample(&b,1,full,flow,now+=33333333,33333333,1,0));
+    for (int i=0;i<360;i++)
+        if ((next=tier_sample(&b,1,full,640*360,now+=33333333,33333333,1,0))) break;
+    assert(next==USE_DSP);
+    b=(TierBudget){.retry_after=now+5000000000ULL};
+    for (int i=0;i<300;i++)
+        assert(!tier_sample(&b,1,full,flow,now+=33333333,33333333,1,0));
+    for (int i=0;i<45;i++)
+        if ((next=tier_sample(&b,1,full,flow,now+=33333333,33333333,1,0))) break;
+    assert(next==USE_DSP);
+    b=(TierBudget){0};
+    for (int i=0;i<19;i++)
+        next=tier_sample(&b,0,full,flow,now+=33333333,33333333,1,i<5);
+    assert(next==USE_HYBRID);
+    b=(TierBudget){0};
+    for (int i=0;i<100;i++)
+        assert(!tier_sample(&b,0,full,flow,now+=16666667,16666667,i%10==0,0));
+}
+#endif
+
 int main(void) {
+#ifndef DECKY_HYBRID
+    check_tier_budget();
+#endif
+    FrameTimes f={0};
+    uint64_t timestamp=1;
+    frame_record(&f,timestamp);
+    for (int i=0;i<99;i++) frame_record(&f,timestamp+=20000000ULL);
+    assert(!frame_summary(&f).low_x10);
+    frame_record(&f,timestamp+=100000000ULL);
+    assert(frame_summary(&f).low_x10==100 && frame_summary(&f).worst_us==100000);
+    for (int i=0;i<240;i++) frame_record(&f,timestamp+=25000000ULL);
+    assert(frame_summary(&f).low_x10==400 && frame_summary(&f).mean_us==25000);
+    frame_record(&f,timestamp+2000000000ULL);
+    assert(!f.count);
+    check_cadence();
     check_rates();
     check_rate_backoff();
     assert(flow_percent("0.8\n") == 80 && flow_percent("0.749999999\n") == 75);
@@ -268,6 +504,55 @@ int main(void) {
     ctx.poll_at = 0;
     assert(active() && ctx.fixed && ctx.rate == 3 && opens == before + 1);
     assert(!read_profile(path, "23").fixed);
+    for (int fps=60; fps<=120; fps+=30) {
+        assert(ftruncate(fd,0)==0 && lseek(fd,0,SEEK_SET)==0);
+        dprintf(fd,"[[profile]]\nactive_in = [ \"3489700\" ]\nmultiplier = 2\nflow_scale = 0.75\n"
+                   "# decky: hexagon_auto = false\n# decky: target_fps = %d\r\n"
+                   "[[profile]]\nactive_in = [ \"23\" ]\nmultiplier = 1\n# decky: target_fps = 60\n",fps);
+        ctx.poll_at=0;
+        assert(active() && !ctx.fixed && ctx.target_fps==fps && ctx.rate==4 && opens==before+1);
+        assert(!read_profile(path,"23").target_fps);
+    }
+#ifndef DECKY_HYBRID
+    ctx.rates=(RateWindow){0};
+    for (unsigned j=1;j<=61;j++) adapt(50000000,0,j%10==0,0,j*50000000ULL);
+    assert(ctx.rate==4);
+    setenv("DECKY_FG_HYBRID_SOCKET","test",1);
+    for (int busy=0;busy<=1;busy++) {
+        ctx.rates=(RateWindow){0};
+        for (unsigned j=1;j<=61;j++) {
+            ctx.rates.busy[ctx.rates.slot]+=busy;
+            adapt(50000000,0,1,0,j*50000000ULL);
+        }
+        assert(ctx.switch_pending==busy);
+    }
+    ctx.poll_at=0;
+    assert(!active() && !sessions && selected);
+    ctx.poll_at=ctx.retry_at=0;
+    assert(active() && sessions==1 && ctx.fallback);
+    before++;
+    ctx.switch_pending=USE_DSP;
+    ctx.poll_at=0;
+    assert(!active() && !selected && !sessions);
+    ctx.poll_at=ctx.retry_at=0;
+    assert(active() && sessions==1 && !ctx.fallback);
+    before++;
+    switch_tier(1,now_ns(),"test DSP error");
+    assert(!sessions && selected && ctx.budget.strikes==2);
+    ctx.poll_at=ctx.retry_at=0;
+    assert(active() && sessions==1 && ctx.fallback);
+    retry("test hybrid failure",now_ns());
+    assert(!sessions && !selected && !can_switch(now_ns()));
+    ctx.poll_at=ctx.retry_at=0;
+    assert(active() && sessions==1 && !ctx.fallback);
+    before+=2;
+    setenv("DECKY_FG_HYBRID_SOCKET","",1);
+#endif
+    assert(ftruncate(fd,0)==0 && lseek(fd,0,SEEK_SET)==0);
+    dprintf(fd,"[[profile]]\nactive_in = [ \"3489700\" ]\nmultiplier = 3\nflow_scale = 0.75\n"
+               "# decky: hexagon_auto = false\n# decky: target_fps = 600\n");
+    ctx.poll_at=0;
+    assert(active() && !ctx.target_fps && ctx.fixed && ctx.rate==3 && opens==before+1);
     retry("test fixed reconnect", now_ns());
     assert(ctx.rate == 3 && !sessions);
     close(fd);
@@ -307,6 +592,8 @@ int main(void) {
     ctx.acquired = (VkSemaphore)(uintptr_t)2;
     ctx.uploaded[1] = (VkSemaphore)(uintptr_t)3;
     ctx.copied = (VkFence)(uintptr_t)4;
+    ctx.restored = (VkFence)(uintptr_t)6;
+    ctx.read_done = (VkFence)(uintptr_t)7;
     ctx.timing = 1;
     ctx.mapped = staging;
     ctx.bytes = sizeof(unsigned);
@@ -320,6 +607,7 @@ int main(void) {
     LSFGVKMangoHudPresentQuery hud = {1, &domain, &stage};
     LSFGVKPresentQuery query = {LSFGVK_STRUCTURE_TYPE_PRESENT_QUERY, NULL, 1, &count, &hud};
     VkPresentInfoKHR info = {.pNext = &query, .swapchainCount = 1, .pSwapchains = &ctx.chain, .pImageIndices = &index};
+    simulated_ns=now_ns();
     for (unsigned n = 1; n <= 6; ++n) {
         if (n==5) {
             ctx.completed=1;
@@ -341,6 +629,8 @@ int main(void) {
         if (n==6) assert(!lending && image_wait==2000000ULL);
         assert(count == (n <= 2 ? 1 : 2));
     }
+    simulated_ns=0;
+    ctx.last_input=now_ns();
     unsigned expected[] = {10, 10, 15, 20, 25, 30, 35, 40, 45, 50};
     assert(shown == 10 && !memcmp(expected, displayed, sizeof expected));
     for (unsigned n = 7; n <= 10; ++n) {
@@ -366,9 +656,9 @@ int main(void) {
     assert(count == 4 && !memcmp(displayed+shown-4, four, sizeof four));
     uint64_t start = now_ns();
     for (int j = 0; j < 60; ++j)
-        adapt(50000000, 60000000, 0, start + j * 50000000ULL);
+        adapt(50000000, 60000000, ctx.rate - 1, 0, start + j * 50000000ULL);
     assert(ctx.rate == 4);
-    adapt(50000000, 60000000, 0, start + 3000000000ULL);
+    adapt(50000000, 60000000, ctx.rate - 1, 0, start + 3000000000ULL);
     assert(ctx.rate == 3);
     source = 156;
     assert(QueuePresentKHR(queue, &info) == VK_SUCCESS && count == 1);
@@ -411,8 +701,56 @@ int main(void) {
         if (late) assert(*borrowed == 192);
     }
     assert(displayed[shown-2] == 287);
+    // Hot switch from the previous 2x cap to 40 -> 60. The answer from
+    // the old mode must not leak into the new cadence.
+    simulated_ns=now_ns()+25000000;
+    ctx.last_input=simulated_ns-25000000;
+    ctx.fifo=0;
+    fd=open(path,O_WRONLY|O_TRUNC);
+    assert(fd>=0);
+    dprintf(fd,"[[profile]]\nactive_in = [ \"3489700\" ]\nmultiplier = 2\n# decky: target_fps = 60\n");
+    close(fd);
+    ctx.poll_at=0;
+    unsigned missed=ctx.missed;
+    for (unsigned i=0; i<160; ++i) {
+        source=314+i*12;
+        assert(QueuePresentKHR(queue,&info)==VK_SUCCESS);
+        assert(count==1+i%2 && displayed[shown-1]==302+i*12);
+        if (count==2) assert(displayed[shown-2]==296+i*12);
+        simulated_ns+=25000000;
+    }
+    assert(ctx.rate==4 && ctx.missed==missed);
+    // At sustained native FPS skip readback, then prime a fresh pair on
+    // the way back down. No output from before bypass can be presented.
+    for (unsigned i=0; i<120; ++i) {
+        source=2234+i*12;
+        assert(QueuePresentKHR(queue,&info)==VK_SUCCESS);
+        simulated_ns+=10000000;
+    }
+    assert(ctx.cadence.bypass && displayed[shown-1]==source && borrowed_id<ctx.serial);
+    for (unsigned i=0; i<20; ++i) {
+        source=3674+i*12;
+        simulated_ns+=33333333;
+        assert(QueuePresentKHR(queue,&info)==VK_SUCCESS);
+    }
+    assert(!ctx.cadence.bypass && count==2 && displayed[shown-1]==3674+18*12);
+    fd=open(path,O_WRONLY|O_TRUNC);
+    assert(fd>=0);
+    dprintf(fd,"[[profile]]\nactive_in = [ \"3489700\" ]\nmultiplier = 2\n# decky: target_fps = 120\n");
+    close(fd);
+    ctx.poll_at=0;
+    for (unsigned i=0; i<10; ++i) {
+        source=3914+i*12;
+        simulated_ns+=33333333;
+        assert(QueuePresentKHR(queue,&info)==VK_SUCCESS);
+        assert(count==(i ? 4 : 1));
+    }
+    simulated_ns+=250000000;
+    source=3914+10*12;
+    assert(QueuePresentKHR(queue,&info)==VK_SUCCESS && count==1 && !ctx.pending_want);
+    assert(displayed[shown-1]==source);
     for (unsigned i = 1; i < shown; ++i) assert(displayed[i] >= displayed[i-1]);
     unlink(path);
-    puts("PASS: monotonic pixels, first present, late job, 2/3/4x, OFF, reconnect");
+    puts("PASS: monotonic pixels, first present, late job, 2/3/4x, OFF, reconnect, adaptive 60/90/120 FPS");
     return 0;
 }

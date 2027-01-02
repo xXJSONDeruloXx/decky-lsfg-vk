@@ -136,7 +136,7 @@ with zipfile.ZipFile(OUT, "a" if args.bundle else "w", compression=zipfile.ZIP_D
         if path == ROOT / "package.json":
             # Give Decky a distinct version for the experimental frontend bundle.
             metadata = json.loads(data)
-            metadata["version"] += "-fit.28"
+            metadata["version"] += "-hexagon"
             data = (json.dumps(metadata, indent=2) + "\n").encode()
         if path.name == "launch":
             data = data.replace(b"\r\n", b"\n")

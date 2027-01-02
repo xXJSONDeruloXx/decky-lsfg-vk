@@ -24,15 +24,16 @@ if grep -Eq '"active_clients"[[:space:]]*:[[:space:]]*[1-9]' /run/vela-npu/diag/
     echo "Vela has priority. Keeping GPU frame generation." >"$cache/runtime.log"
     exec "$@"
 fi
-mode=tier2
+unset DECKY_FG_HYBRID_SOCKET
+mode=auto31
 case "${SteamAppId:-}" in
     ''|*[!0-9]*) ;;
     *) if [ -r "${LSFGVK_CONFIG:-}" ]; then
         mode=$(awk -v app="$SteamAppId" '
             /^\[/ { selected=0 }
             /^active_in = \[/ { selected=index($0, "\"" app "\"") }
-            selected && /^# decky: hexagon_mode = "hybrid(31|4)"\r?$/ {
-                print (index($0,"hybrid4") ? "hybrid4" : "hybrid31"); exit
+            selected && /^# decky: hexagon_mode = "(tier2|hybrid31|hybrid4)"\r?$/ {
+                gsub(/["\r]/, "", $5); print $5; exit
             }' "$LSFGVK_CONFIG")
     fi ;;
 esac
@@ -86,6 +87,22 @@ if [ -n "${VK_LAYER_PATH:-}" ]; then
 fi
 export VK_INSTANCE_LAYERS="${VK_INSTANCE_LAYERS:+$VK_INSTANCE_LAYERS:}VK_LAYER_DECKY_hexagon"
 if [ "$probe" = "$dir/probe" ]; then
-    exec "$probe" --launch "$@"
+    set -- "$probe" --launch "$@"
+else
+    set -- "$probe" "$dir/probe" --launch "$@"
 fi
-exec "$probe" "$dir/probe" --launch "$@"
+# An idle listener costs no DSP session. Keep the primary command intact.
+case "$mode" in
+    auto31|"")
+        standby="$dir/hybrid"
+        shader="$(dirname "$dll")/lsfg-vk.dll"
+        if [ -r "$shader" ] && [ -r "$standby/libthorflow_skel.so" ] && [ -r "$standby/probe" ]; then
+            export DECKY_FG_VK_DLL="$shader" DECKY_FG_STANDBY_DIR="$standby"
+            if [ -x "$standby/probe" ]; then
+                set -- "$standby/probe" --standby "$@"
+            elif [ -x /lib/ld-linux-aarch64.so.1 ]; then
+                set -- /lib/ld-linux-aarch64.so.1 "$standby/probe" --standby "$@"
+            fi
+        fi ;;
+esac
+exec "$@"

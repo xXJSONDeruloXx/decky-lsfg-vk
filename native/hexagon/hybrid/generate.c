@@ -74,6 +74,7 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
     void *lib=dlopen("libvulkan.so.1",RTLD_NOW);
     if (!lib) return 0;
     LOAD(vkCreateInstance); LOAD(vkEnumeratePhysicalDevices); LOAD(vkGetPhysicalDeviceProperties);
+    LOAD(vkGetPhysicalDeviceFeatures2); LOAD(vkEnumerateDeviceExtensionProperties);
     LOAD(vkGetPhysicalDeviceQueueFamilyProperties); LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkCreateDevice); LOAD(vkGetDeviceQueue); LOAD(vkCreateCommandPool); LOAD(vkAllocateCommandBuffers);
     LOAD(vkBeginCommandBuffer); LOAD(vkCreateBuffer); LOAD(vkGetBufferMemoryRequirements);
@@ -84,6 +85,7 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
     LOAD(vkUpdateDescriptorSets); LOAD(vkCreateShaderModule); LOAD(vkCreatePipelineLayout);
     LOAD(vkCreateComputePipelines); LOAD(vkCmdBindPipeline); LOAD(vkCmdBindDescriptorSets);
     LOAD(vkCmdDispatch); LOAD(vkCmdCopyImageToBuffer); LOAD(vkEndCommandBuffer);
+    LOAD(vkCreateFence); LOAD(vkDestroyFence); LOAD(vkWaitForFences); LOAD(vkResetFences);
     LOAD(vkQueueSubmit); LOAD(vkQueueWaitIdle); LOAD(vkDestroyDevice); LOAD(vkDestroyInstance);
     LOAD(vkDestroyPipeline); LOAD(vkDestroyShaderModule); LOAD(vkDestroyPipelineLayout);
     LOAD(vkDestroyDescriptorPool); LOAD(vkDestroyDescriptorSetLayout); LOAD(vkDestroyCommandPool);
@@ -114,7 +116,55 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
     float priority=0.5f;
     VkDeviceQueueCreateInfo qi={INFO(DEVICE_QUEUE_CREATE_INFO),.queueFamilyIndex=q,.queueCount=1,.pQueuePriorities=&priority};
     VkDevice dev;
-    VK(vkCreateDevice(gpu,&(VkDeviceCreateInfo){INFO(DEVICE_CREATE_INFO),.queueCreateInfoCount=1,.pQueueCreateInfos=&qi},NULL,&dev));
+    // The helper owns this device. Do not change the game's Vulkan features.
+    // Round-up dispatches (including 1080p) can include partial workgroups.
+    VkExtensionProperties extensions[512];
+    uint32_t num=512;
+    VK(vkEnumerateDeviceExtensionProperties(gpu,NULL,&num,extensions));
+    int robust2=0,compression=0,robust1=0;
+    for (unsigned i=0;i<num;i++) {
+        const char *name=extensions[i].extensionName;
+        robust2|=!strcmp(name,VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+        robust1|=!strcmp(name,VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME);
+        compression|=!strcmp(name,VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
+    }
+    VkPhysicalDeviceRobustness2FeaturesEXT robust={INFO(PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT)};
+    VkPhysicalDeviceImageRobustnessFeatures image={INFO(PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES)};
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT control={INFO(PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT)};
+    VkPhysicalDeviceFeatures2 supported={INFO(PHYSICAL_DEVICE_FEATURES_2)};
+    if (robust2) { robust.pNext=supported.pNext; supported.pNext=&robust; }
+    if (robust1) { image.pNext=supported.pNext; supported.pNext=&image; }
+    if (compression) { control.pNext=supported.pNext; supported.pNext=&control; }
+    vkGetPhysicalDeviceFeatures2(gpu,&supported);
+    VkPhysicalDeviceFeatures enabled={
+        .robustBufferAccess=supported.features.robustBufferAccess,
+        .shaderStorageImageWriteWithoutFormat=supported.features.shaderStorageImageWriteWithoutFormat,
+        .shaderImageGatherExtended=supported.features.shaderImageGatherExtended,
+        .shaderSampledImageArrayDynamicIndexing=supported.features.shaderSampledImageArrayDynamicIndexing};
+    const char *names[2];
+    VkDeviceCreateInfo device={INFO(DEVICE_CREATE_INFO),.queueCreateInfoCount=1,
+        .pQueueCreateInfos=&qi,.pEnabledFeatures=&enabled,.ppEnabledExtensionNames=names};
+    if (robust.robustImageAccess2) {
+        names[device.enabledExtensionCount++]=VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+        robust.pNext=NULL;
+        robust.nullDescriptor=VK_FALSE;
+        robust.robustBufferAccess2 &= enabled.robustBufferAccess;
+        device.pNext=&robust;
+        fg_log("Tier 1 robustImageAccess2 enabled");
+    } else if (image.robustImageAccess) {
+        names[device.enabledExtensionCount++]=VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME;
+        image.pNext=NULL;
+        device.pNext=&image;
+        fg_log("Tier 1 robustImageAccess enabled");
+    } else fg_log("Tier 1 driver lacks optional robust image access");
+    VkImageCompressionControlEXT plain={INFO(IMAGE_COMPRESSION_CONTROL_EXT),
+        .flags=VK_IMAGE_COMPRESSION_DISABLED_EXT};
+    if (control.imageCompressionControl) {
+        names[device.enabledExtensionCount++]=VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME;
+        control.pNext=(void*)device.pNext;
+        device.pNext=&control;
+    }
+    VK(vkCreateDevice(gpu,&device,NULL,&dev));
     VkQueue queue;
     vkGetDeviceQueue(dev,q,0,&queue);
     VkCommandPool pool;
@@ -176,10 +226,21 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
         if (!is4 && div==4) { bpp=8; fmt=VK_FORMAT_R16G16B16A16_SFLOAT; }
         VkImage image;
         VkExtent3D extent={x,y,1};
-        VK(vkCreateImage(dev,&(VkImageCreateInfo){INFO(IMAGE_CREATE_INFO),.imageType=VK_IMAGE_TYPE_2D,.format=fmt,
+        VkImageCreateInfo ci={INFO(IMAGE_CREATE_INFO),.imageType=VK_IMAGE_TYPE_2D,.format=fmt,
             .extent=extent,.mipLevels=1,.arrayLayers=layers,.samples=VK_SAMPLE_COUNT_1_BIT,
             .usage=i==last?VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT:
-                         VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT},NULL,&image));
+                         VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+        // Avoid compression metadata for private images shared between the
+        // transfer and compute stages. Leave swapchain images untouched.
+        if (control.imageCompressionControl) ci.pNext=&plain;
+        VkResult created=vkCreateImage(dev,&ci,NULL,&image);
+        if (ci.pNext && (created==VK_ERROR_COMPRESSION_EXHAUSTED_EXT ||
+                         created==VK_ERROR_FORMAT_NOT_SUPPORTED)) {
+            ci.pNext=NULL;
+            created=vkCreateImage(dev,&ci,NULL,&image);
+        }
+        VK(created);
+        if (i==3 && ci.pNext) fg_log("Tier 1 uncompressed original images");
         vkGetImageMemoryRequirements(dev,image,&req);
         VkDeviceMemory backing;
         type=memory_type(&mem,req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -265,6 +326,10 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,NULL,0,NULL);
         VK(vkEndCommandBuffer(cmd));
     }
+    // All synthesis passes use this private queue. A single reusable
+    // fence covers the preceding upload and this pass's readback.
+    VkFence complete;
+    VK(vkCreateFence(dev,&(VkFenceCreateInfo){INFO(FENCE_CREATE_INFO)},NULL,&complete));
     int resident=0;
     uint8_t *base=live->shared;
     int ready=1,ok=1;
@@ -318,6 +383,13 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
                 unsigned row=x*channels*bpc,pitch=lsfg_npu_l4_pitch(x,channels*bpc);
                 const int binding[]={4,5,6,7,8,9,8,9,10,10,11};
                 const int layer[]={0,0,0,0,0,0,1,1,0,1,0};
+                const VkBufferImageCopy *region=&regions[binding[k]];
+                if (x!=region->imageExtent.width || y!=region->imageExtent.height ||
+                    layer[k]>=region->imageSubresource.layerCount || row>pitch) {
+                    vkQueueWaitIdle(queue);
+                    fg_log("Tier 1 motion map dimensions do not match Vulkan texture");
+                    return 0;
+                }
                 uint8_t *dst=data+offsets[binding[k]]+layer[k]*y*row;
                 for (unsigned j=0;j<y;j++) memcpy(dst+j*row,maps[k]+j*pitch,row);
             }
@@ -334,7 +406,7 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
             params.t=(float)(j+1)/(count+1);
             memcpy(data,&params,sizeof params);
             cmd=passes[3+j];
-            VK(vkQueueSubmit(queue,1,&(VkSubmitInfo){INFO(SUBMIT_INFO),.commandBufferCount=1,.pCommandBuffers=&cmd},NULL));
+            VK(vkQueueSubmit(queue,1,&(VkSubmitInfo){INFO(SUBMIT_INFO),.commandBufferCount=1,.pCommandBuffers=&cmd},complete));
             // Only the copied maps are read by this submission. The DSP can
             // overwrite its own maps for the next timestamp while Adreno works.
             int sent=1;
@@ -344,15 +416,22 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
             }
             // The previous submit has completed and its readback slot is
             // distinct from this one. Only the last copy must wait here.
-            if (j && !copy_result(live,output,data+offset,stride,bytes,j-1)) return 0;
-            VK(vkQueueWaitIdle(queue));
+            if (j && !copy_result(live,output,data+offset,stride,bytes,j-1)) {
+                vkQueueWaitIdle(queue);
+                ok=0;
+                break;
+            }
+            VK(vkWaitForFences(dev,1,&complete,VK_TRUE,UINT64_MAX));
+            VK(vkResetFences(dev,1,&complete));
             if (!sent) return 0;
         }
+        if (!ok) break;
         if (count && !copy_result(live,output,data+offset,stride,bytes,count-1)) return 0;
         resident=count>0;
         ++frame;
         if (send(live->sock,&count,sizeof count,MSG_NOSIGNAL)!=sizeof count) break;
     }
+    vkDestroyFence(dev,complete,NULL);
     vkDestroyCommandPool(dev,pool,NULL);
     vkDestroyPipeline(dev,pipe,NULL);
     vkDestroyShaderModule(dev,module,NULL);

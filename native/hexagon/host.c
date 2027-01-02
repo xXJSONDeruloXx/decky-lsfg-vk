@@ -32,6 +32,21 @@ static int same_user(int sock) {
 }
 
 #ifdef PROBE
+// Let inactive servers sleep until a connection or process exit. Older
+// kernels and restricted runtimes retain the bounded polling fallback.
+static int watch_exit(pid_t pid) {
+#ifdef SYS_pidfd_open
+    if (pid>0) return (int)syscall(SYS_pidfd_open,pid,0);
+#endif
+    return -1;
+}
+
+static int client_ready(int listener,int parent,int worker,int timeout) {
+    struct pollfd events[]={{listener,POLLIN,0},{parent,POLLIN,0},{worker,POLLIN,0}};
+    int n=poll(events,3,timeout);
+    return n>0 && (events[0].revents&POLLIN);
+}
+
 #ifdef DECKY_HYBRID
 #include "hybrid/service.h"
 #else
@@ -53,19 +68,21 @@ static void handoff(int sock, const lsfg_npu_local_config *config) {
 }
 
 static void serve(int listener, pid_t game, const lsfg_npu_local_config *config) {
-    struct pollfd p = {.fd = listener, .events = POLLIN};
+    int parent=watch_exit(game);
     while (getppid() == game || decky_serving()) {
-        if (poll(&p, 1, 500) <= 0) continue;
+        int alive=getppid()==game;
+        if (!client_ready(listener,alive ? parent : -1,-1,alive && parent>=0 ? -1 : 500)) continue;
         int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
         if (client < 0) break;
         handoff(client, config);
         close(client);
     }
+    if (parent>=0) close(parent);
 }
 
 #endif
 
-int launch_game(char **args, const lsfg_npu_local_config *config) {
+int launch_game(char **args, const lsfg_npu_local_config *config, int standby) {
     char path[256];
     struct sockaddr_un addr = {0};
     pid_t game = getpid();
@@ -75,7 +92,7 @@ int launch_game(char **args, const lsfg_npu_local_config *config) {
     snprintf(name, sizeof name, "%s/dsp", path);
     int sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (sock < 0 || !address(&addr, name) || bind(sock, (void *)&addr, sizeof addr) ||
-        listen(sock, 4) || setenv("DECKY_FG_SOCKET", name, 1)) goto fail;
+        listen(sock, 4) || setenv(standby ? "DECKY_FG_HYBRID_SOCKET" : "DECKY_FG_SOCKET", name, 1)) goto fail;
     pid_t pid = fork();
     if (pid < 0) goto fail;
     if (pid == 0) {
@@ -87,6 +104,20 @@ int launch_game(char **args, const lsfg_npu_local_config *config) {
         if (nullfd >= 0) {
             for (int i = 0; i <= 2; ++i) dup2(nullfd, i);
             if (nullfd > 3) close(nullfd);
+        }
+        if (standby) {
+            setenv("DECKY_FG_MODEL","3.1",1);
+            const char *dir = getenv("DECKY_FG_STANDBY_DIR");
+            if (!dir) _exit(1);
+            setenv("DECKY_FG_DIR",dir,1);
+            const char *paths[]={"ADSP_LIBRARY_PATH","DSP_LIBRARY_PATH"};
+            for (int i=0;i<2;i++) {
+                char *path;
+                const char *old=getenv(paths[i]);
+                if (asprintf(&path,"%s;%s",dir,old ? old : "")<0) _exit(1);
+                setenv(paths[i],path,1);
+                free(path);
+            }
         }
         serve(3, game, config);
         close(3);
@@ -104,17 +135,22 @@ fail:
     rmdir(path);
     return -1;
 }
-#elif defined(DECKY_HYBRID)
+#else
 int hybrid_connect(void) {
     struct sockaddr_un addr = {0};
-    if (!address(&addr, getenv("DECKY_FG_SOCKET"))) return -1;
+#ifdef DECKY_HYBRID
+    const char *path = getenv("DECKY_FG_SOCKET");
+#else
+    const char *path = getenv("DECKY_FG_HYBRID_SOCKET");
+#endif
+    if (!address(&addr, path)) return -1;
     int sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (sock < 0) return -1;
     if (!connect(sock, (void *)&addr, sizeof addr) && same_user(sock)) return sock;
     close(sock);
     return -1;
 }
-#else
+#ifndef DECKY_HYBRID
 lsfg_npu *host_open(void *ctx, uint32_t w, uint32_t h) {
     (void)ctx;
     struct sockaddr_un addr = {0};
@@ -137,4 +173,5 @@ lsfg_npu *host_open(void *ctx, uint32_t w, uint32_t h) {
     close(sock);
     return fd < 0 ? NULL : lsfg_npu_open_fd(fd, w, h);
 }
+#endif
 #endif

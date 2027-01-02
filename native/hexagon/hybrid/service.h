@@ -52,12 +52,19 @@ static void session(int sock,const lsfg_npu_local_config *cfg) {
 }
 
 static void serve(int listener,pid_t game,const lsfg_npu_local_config *cfg) {
-    struct pollfd p={.fd=listener,.events=POLLIN};
+    int parent=watch_exit(game), child=-1;
     signal(SIGCHLD,SIG_DFL);
     pid_t worker=0;
     while (getppid()==game || worker>0) {
-        if (worker>0 && waitpid(worker,NULL,WNOHANG)==worker) worker=0;
-        if (poll(&p,1,250)<=0) continue;
+        if (worker>0 && waitpid(worker,NULL,WNOHANG)==worker) {
+            worker=0;
+            if (child>=0) close(child);
+            child=-1;
+        }
+        int alive=getppid()==game;
+        if (!alive && !worker) break;
+        int fallback=(alive && parent<0) || (worker>0 && child<0);
+        if (!client_ready(listener,alive ? parent : -1,child,fallback ? 250 : -1)) continue;
         int client=accept4(listener,NULL,NULL,SOCK_CLOEXEC);
         if (client<0) break;
         // A scale change can reconnect before the old device finishes teardown.
@@ -65,14 +72,19 @@ static void serve(int listener,pid_t game,const lsfg_npu_local_config *cfg) {
             if (waitpid(worker,NULL,WNOHANG)==worker) worker=0;
             else usleep(10000);
         }
+        if (worker<=0 && child>=0) { close(child); child=-1; }
         if (worker<=0 && same_user(client)) {
             worker=fork();
             if (!worker) {
+                if (parent>=0) close(parent);
                 close(listener);
                 session(client,cfg);
                 _exit(0);
             }
+            child=watch_exit(worker);
         }
         close(client);
     }
+    if (child>=0) close(child);
+    if (parent>=0) close(parent);
 }

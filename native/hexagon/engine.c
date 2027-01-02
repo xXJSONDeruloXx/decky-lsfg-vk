@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "lsfg_npu_local.h"
 #include "lsfg_npu_pipe.h"
 #include <stdio.h>
@@ -9,6 +12,7 @@
 #include <time.h>
 #include <arm_neon.h>
 #include <linux/dma-heap.h>
+#include <linux/dma-buf.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <pthread.h>
@@ -54,7 +58,7 @@ static int configure(void) {
 }
 
 #ifdef PROBE
-int launch_game(char **args, const lsfg_npu_local_config *config);
+int launch_game(char **args, const lsfg_npu_local_config *config, int standby);
 int main(int argc, char **argv) {
     lsfg_npu_local_status status = {0};
     char why[256] = {0};
@@ -66,10 +70,23 @@ int main(int argc, char **argv) {
         report(NULL, "FastRPC transport loaded");
         return 0;
     }
+#ifdef DECKY_HYBRID
+    if (argc > 2 && !strcmp(argv[1], "--standby")) {
+        int check_shader(int);
+        if (configure() && check_shader(0)) {
+            host_service = 1;
+            int rc = launch_game(argv + 2, &config, 1);
+            if (rc >= 0) return rc;
+        }
+        unsetenv("DECKY_FG_HYBRID_SOCKET");
+        execvp(argv[2], argv + 2);
+        return 127;
+    }
+#endif
     if (!configure()) return 1;
     if (argc > 2 && !strcmp(argv[1], "--launch")) {
         host_service = 1;
-        int rc = launch_game(argv + 2, &config);
+        int rc = launch_game(argv + 2, &config, 0);
         if (rc >= 0) return rc;
         fg_log("Host socket unavailable, retaining original GPU settings");
         unsetenv("DISABLE_LSFGVK");
@@ -110,9 +127,29 @@ int main(int argc, char **argv) {
 #ifdef DECKY_HYBRID
 #include "hybrid/client.h"
 #else
+// Both Tier 1 entry paths share the same DMA-BUF or sealed memfd client.
+#include "tier.h"
+#define fg_open hybrid_open
+#define fg_close hybrid_close
+#define fg_ready hybrid_ready
+#define fg_batch hybrid_batch
+#define fg_output hybrid_output
+#include "hybrid/client.h"
+#undef fg_open
+#undef fg_close
+#undef fg_ready
+#undef fg_batch
+#undef fg_output
+static int use_hybrid;
+void fg_select_hybrid(int enable) { use_hybrid = enable; }
+
 // One pipe per process. Its upstream worker lives until process exit.
 // The layer keeps the borrowed staging slots valid through job completion.
 static lsfg_npu_pipe *worker;
+unsigned fg_hvx_threads(void) {
+    int n=worker ? lsfg_npu_pipe_threads(worker) : 0;
+    return n>0 ? (unsigned)n : 4;
+}
 lsfg_npu *host_open(void *ctx, uint32_t w, uint32_t h);
 static lsfg_npu_t2_buf frames[2 + LSFG_NPU_GENS];
 static uint64_t seq;
@@ -130,6 +167,7 @@ static int acquire(void *ctx, uint32_t w, uint32_t h, int want, lsfg_npu_t2_buf 
 }
 
 void fg_close(void) {
+    if (use_hybrid) { hybrid_close(); return; }
     if (worker) lsfg_npu_pipe_close(worker);
     // The host retains its own references until the DSP unmaps the slots.
     for (int i = 0; i < 2 + LSFG_NPU_GENS; ++i) {
@@ -143,6 +181,7 @@ void fg_close(void) {
 }
 
 int fg_open(unsigned w, unsigned h, unsigned fw, unsigned fh) {
+    if (use_hybrid) return hybrid_open(w,h,fw,fh);
     if (frames[0].handle) fg_close();
     if (!worker) {
         if (!getenv("DECKY_FG_SOCKET")) return 0;
@@ -185,6 +224,7 @@ fail:
 }
 
 int fg_ready(void) {
+    if (use_hybrid) return hybrid_ready();
     if (lsfg_npu_pipe_service(worker, &flow, 1, NULL, NULL))
         return lsfg_npu_pipe_t2_ok(worker) ? 1 : -1;
     struct timespec now;
@@ -217,21 +257,45 @@ static void pixels(unsigned char *dst, unsigned ds, const unsigned char *src, un
     }
 }
 
+// The system heap is CPU cached. DSP-side flushes do not replace the
+// kernel CPU access protocol on the input and output DMA-BUFs.
+static int sync_frame(int fd, unsigned flags) {
+    struct dma_buf_sync access={.flags=flags};
+    int rc;
+    do rc=ioctl(fd,DMA_BUF_IOCTL_SYNC,&access); while (rc<0 && errno==EINTR);
+    if (rc) fg_log("Tier 2 DMA-BUF sync failed, discarding batch");
+    return rc==0;
+}
+
+static int copy_frame(void *output, int bgra, const lsfg_npu_t2_buf *buf) {
+    if (!sync_frame(buf->fd,DMA_BUF_SYNC_START|DMA_BUF_SYNC_READ)) return 0;
+    pixels(output,image_w*4,buf->handle,buf->stride,bgra);
+    return sync_frame(buf->fd,DMA_BUF_SYNC_END|DMA_BUF_SYNC_READ);
+}
+
 // Output slots are ordered by timestamp and live until the next post.
 static lsfg_npu_t2_answer answer;
 int fg_batch(const void *staging, int bgra, int want) {
+    if (use_hybrid) return hybrid_batch(staging,bgra,want);
     if (want < 0 || want > LSFG_NPU_GENS) return -1;
     lsfg_npu_t2_buf *cur = &frames[seq & 1];
     lsfg_npu_t2_buf *prev = seq ? &frames[(seq - 1) & 1] : NULL;
+    if (!sync_frame(cur->fd,DMA_BUF_SYNC_START|DMA_BUF_SYNC_WRITE)) return -1;
     pixels(cur->handle, cur->stride, staging, image_w * 4, bgra);
+    if (!sync_frame(cur->fd,DMA_BUF_SYNC_END|DMA_BUF_SYNC_WRITE)) return -1;
     ++seq;
-    if (!lsfg_npu_pipe_t2_post(worker, seq, seq, prev, cur, image_w, image_h, 50, 250, want)
-        || !lsfg_npu_pipe_t2_join(worker, &answer)) return -1;
+    if (!lsfg_npu_pipe_t2_post(worker, seq, seq, prev, cur, image_w, image_h, 50, 250, want)) return -1;
+    answer.map_failed=answer.map_timed_out=0;
+    int ok=lsfg_npu_pipe_t2_join(worker,&answer);
+    if (answer.map_failed) return FG_MAP_REFUSED;
+    if (answer.map_timed_out) return FG_MAP_TIMEOUT;
+    if (!ok) return -1;
     return answer.ngen;
 }
 
 void fg_output(void *output, int bgra, int i) {
-    pixels(output, image_w * 4, answer.gen[i].handle, answer.gen[i].stride, bgra);
+    if (use_hybrid) { hybrid_output(output,bgra,i); return; }
+    copy_frame(output,bgra,&answer.gen[i]);
 }
 
 #endif
@@ -270,8 +334,8 @@ static unsigned char *early_output;
 static int copied_outputs;
 void decky_t2_copy(const lsfg_npu_t2_buf *buf, int index) {
     if (!early_output || index!=copied_outputs || atomic_load(&job.expired)) return;
-    pixels(early_output+index*job.bytes, image_w*4, buf->handle, buf->stride, job.bgra);
-    ++copied_outputs;
+    if (!copy_frame(early_output+index*job.bytes,job.bgra,buf)) copied_outputs=-1;
+    else ++copied_outputs;
 }
 #endif
 
@@ -287,9 +351,8 @@ static void *run_jobs(void *unused) {
         // After a missed input update motion history without requesting any
         // outputs for the non-adjacent pair. Tier 2 accepts ng=0 for this.
         int want = job.previous + 1 == job.id ? job.want : 0;
-#ifdef DECKY_HYBRID
         destination=job.output;
-#else
+#ifndef DECKY_HYBRID
         copied_outputs=0;
         early_output=job.output;
 #endif
@@ -297,11 +360,18 @@ static void *run_jobs(void *unused) {
         int first=0;
 #ifndef DECKY_HYBRID
         early_output=NULL;
-        first=copied_outputs;
+        if (copied_outputs<0) n=-1;
+        else first=copied_outputs;
 #endif
         for (int j = first; j < n; ++j) {
             // The presenter may have given up while the DSP was running.
             if (atomic_load(&job.expired)) { n = 0; break; }
+#ifndef DECKY_HYBRID
+            if (!use_hybrid) {
+                if (!copy_frame(job.output+j*job.bytes,job.bgra,&answer.gen[j])) { n=-1; break; }
+                continue;
+            }
+#endif
             fg_output(job.output + j * job.bytes, job.bgra, j);
         }
         pthread_mutex_lock(&job.lock);
@@ -367,12 +437,14 @@ int fg_exchange(const void *src, void *out, int bgra, int want, uint64_t id, uin
     // may lend us part of its FIFO image acquisition budget at 2x.
     if (job.busy) {
         struct timespec end;
-        clock_gettime(CLOCK_REALTIME, &end);
-        end.tv_nsec += 3000000;
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        // A non-adjacent result cannot be presented. Give the worker a
+        // short chance to take the new input, without a full frame wait.
+        end.tv_nsec += job.id+1==id ? 3000000 : 500000;
         if (lend_fifo && job.id+1==id && job.want==1 && want==1)
             end.tv_nsec += 2000000;
         if (end.tv_nsec >= 1000000000) { ++end.tv_sec; end.tv_nsec -= 1000000000; }
-        while (job.busy && !pthread_cond_timedwait(&job.wake, &job.lock, &end)) {}
+        while (job.busy && !pthread_cond_clockwait(&job.wake, &job.lock, CLOCK_MONOTONIC, &end)) {}
         if (job.busy) {
             atomic_store(&job.expired, 1);
             int late=-2;
