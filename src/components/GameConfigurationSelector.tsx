@@ -1,7 +1,7 @@
 import { ButtonItem, ConfirmModal, Field, PanelSectionRow, showModal } from "@decky/ui";
 import { useEffect, useRef } from "react";
 import type { GameTarget, KnownGameSource } from "../utils/gameTargets";
-import { sourceLabel } from "../utils/gameTargets";
+import t, { localizedSourceLabel } from "../i18n/i18n";
 import { CollapsibleItemGroup, collapsibleItemGroupStyles, usePersistentCollapsed } from "./CollapsibleItemGroup";
 
 interface Props {
@@ -20,10 +20,10 @@ const ENABLED_COLLAPSED_KEY = "lsfg-enabled-games-collapsed-v4";
 const AVAILABLE_COLLAPSED_KEY = "lsfg-available-games-collapsed-v3";
 
 function targetDescription(game: GameTarget): string {
-  if (game.isFlatpakShortcut) return "Non-Steam | Use Flatpak Tab";
+  if (game.isFlatpakShortcut) return t("SELECTOR_NON_STEAM_FLATPAK_HINT", "Non-Steam | Use Flatpak Tab");
   return game.source === "unknown"
-    ? "Unknown source · excluded from bulk actions"
-    : sourceLabel(game.source);
+    ? t("SELECTOR_UNKNOWN_SOURCE_DESC", "Unknown source · excluded from bulk actions")
+    : localizedSourceLabel(game.source);
 }
 
 export function GameConfigurationSelector({
@@ -46,10 +46,12 @@ export function GameConfigurationSelector({
   const availableGames = sortGames(targets.filter((game) => !game.configured));
   const enableableGames = availableGames.filter((game) => game.source === source && !game.isFlatpakShortcut);
   const removableGames = enabledGames.filter((game) => game.source === source && !game.isFlatpakShortcut);
-  const sourceName = source === "nonSteam" ? "non-Steam shortcuts" : "Steam games";
+  const sourceName = source === "nonSteam"
+    ? t("SELECTOR_SOURCE_NON_STEAM", "non-Steam shortcuts")
+    : t("SELECTOR_SOURCE_STEAM", "Steam games");
   const emptyDescription = source === "nonSteam"
-    ? "Steam has not reported any eligible non-Steam shortcuts"
-    : "Steam has not reported any eligible installed games";
+    ? t("SELECTOR_EMPTY_NON_STEAM", "Steam has not reported any eligible non-Steam shortcuts")
+    : t("SELECTOR_EMPTY_STEAM", "Steam has not reported any eligible installed games");
   const toItem = (game: GameTarget) => ({
     id: game.appid,
     label: game.name,
@@ -72,9 +74,9 @@ export function GameConfigurationSelector({
   const confirmResetAll = () => {
     showModal(
       <ConfirmModal
-        strTitle={`Remove all ${sourceName} profiles?`}
-        strOKButtonText="Remove all"
-        strCancelButtonText="Cancel"
+        strTitle={t("SELECTOR_REMOVE_ALL_TITLE", "Remove all {source} profiles?").replace("{source}", sourceName)}
+        strOKButtonText={t("COMMON_REMOVE_ALL", "Remove all")}
+        strCancelButtonText={t("PROFILE_CANCEL_BTN", "Cancel")}
         onOK={() => void onResetAll(source)}
         onCancel={() => {}}
       />,
@@ -84,10 +86,10 @@ export function GameConfigurationSelector({
   const confirmEnableAll = () => {
     showModal(
       <ConfirmModal
-        strTitle={`Enable all available ${sourceName}?`}
-        strDescription={`Create individual LSFG-VK profiles for every available ${sourceName}. Unknown-source profiles are excluded. Flatpak profiles are managed separately in the Flatpak tab.`}
-        strOKButtonText="Enable all"
-        strCancelButtonText="Cancel"
+        strTitle={t("SELECTOR_ENABLE_ALL_TITLE", "Enable all available {source}?").replace("{source}", sourceName)}
+        strDescription={t("SELECTOR_ENABLE_ALL_DESC", "Create individual LSFG-VK profiles for every available {source}. Unknown-source profiles are excluded. Flatpak profiles are managed separately in the Flatpak tab.").replace("{source}", sourceName)}
+        strOKButtonText={t("COMMON_ENABLE_ALL", "Enable all")}
+        strCancelButtonText={t("PROFILE_CANCEL_BTN", "Cancel")}
         onOK={() => void onEnableAll(source)}
         onCancel={() => {}}
       />,
@@ -101,11 +103,11 @@ export function GameConfigurationSelector({
       </style>
       {targets.length === 0 && (
         <PanelSectionRow>
-          <Field label={`No ${sourceName} found`} description={emptyDescription} />
+          <Field label={t("SELECTOR_NO_GAMES_FOUND", "No {source} found").replace("{source}", sourceName)} description={emptyDescription} />
         </PanelSectionRow>
       )}
       <CollapsibleItemGroup
-        title="Enabled"
+        title={t("COMMON_ENABLED", "Enabled")}
         items={enabledGames.map(toItem)}
         collapsed={enabledCollapsed}
         onToggle={toggleEnabled}
@@ -113,7 +115,7 @@ export function GameConfigurationSelector({
         toggleRef={enabledToggleRef}
       />
       <CollapsibleItemGroup
-        title="Available"
+        title={t("COMMON_AVAILABLE", "Available")}
         items={availableGames.map(toItem)}
         collapsed={availableCollapsed}
         onToggle={toggleAvailable}
@@ -122,7 +124,7 @@ export function GameConfigurationSelector({
       {enableableGames.length > 0 && (
         <PanelSectionRow>
           <ButtonItem layout="below" onClick={confirmEnableAll} disabled={bulkOperationBusy}>
-            {`Enable all ${sourceName}`}
+            {t("SELECTOR_ENABLE_ALL_BTN", "Enable all {source}").replace("{source}", sourceName)}
           </ButtonItem>
         </PanelSectionRow>
       )}
@@ -132,7 +134,7 @@ export function GameConfigurationSelector({
           onClick={confirmResetAll}
           disabled={bulkOperationBusy || removableGames.length === 0}
         >
-          {`Remove all ${sourceLabel(source)} profiles`}
+          {t("SELECTOR_REMOVE_ALL_BTN", "Remove all {source} profiles").replace("{source}", localizedSourceLabel(source))}
         </ButtonItem>
       </PanelSectionRow>
     </>

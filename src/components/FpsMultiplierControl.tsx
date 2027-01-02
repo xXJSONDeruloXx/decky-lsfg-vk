@@ -39,14 +39,14 @@ export function FpsMultiplierControl({
     <PanelSectionRow>
       <Focusable ref={focusableRef} noFocusRing>
         <SliderField
-          label={`FPS multiplier · ${multiplierLabel}`}
+          label={`${t("CONTENT_FPS_MULTIPLIER", "FPS Multiplier")} · ${multiplierLabel}`}
           value={config.multiplier}
           min={1}
           max={6}
           step={1}
           notchCount={6}
           notchLabels={[
-            { notchIndex: 0, label: "OFF", value: 1 },
+            { notchIndex: 0, label: t("MULTIPLIER_OFF", "OFF"), value: 1 },
             { notchIndex: 1, label: "2X", value: 2 },
             { notchIndex: 2, label: "3X", value: 3 },
             { notchIndex: 3, label: "4X", value: 4 },

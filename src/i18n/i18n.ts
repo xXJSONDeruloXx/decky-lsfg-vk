@@ -1,6 +1,7 @@
+import type { GameSource } from "../utils/gameTargets";
 // languages.json build via CI build
 // to generate for localhost/dev, run `build_i18n_json.sh` script
-import * as languages from "./languages.json";
+import languages from "./languages.json";
 
 type LanguageStrings = Record<string, string>;
 type Language = { name: string; strings?: LanguageStrings };
@@ -10,7 +11,7 @@ type LanguageData = {
   [language: string]: LanguageStrings | Record<string, Language> | Record<string, string>;
 };
 
-const languageData = languages as unknown as LanguageData;
+const languageData = ((languages as unknown as { default?: LanguageData }).default ?? languages) as unknown as LanguageData;
 const steamLanguageMap = languageData.steam_language_map;
 
 const normalizeLanguage = (language: string): string => {
@@ -43,7 +44,21 @@ let cachedLang: string | undefined;
 export const getCurrentLanguage = (): string => {
   if (cachedLang) return cachedLang;
 
-  const lang = normalizeLanguage(window.LocalizationManager.m_rgLocalesToUse[0]);
+  const win = typeof window !== "undefined"
+    ? (window as Window & { LocalizationManager?: { m_rgLocalesToUse?: string[] } })
+    : undefined;
+  const steamClient = typeof globalThis !== "undefined"
+    ? (globalThis as { SteamClient?: { Settings?: { GetCurrentLanguage?: () => string } } }).SteamClient
+    : undefined;
+  const navLang = typeof navigator !== "undefined" ? navigator.language : undefined;
+
+  const rawLang =
+    win?.LocalizationManager?.m_rgLocalesToUse?.[0]
+    || steamClient?.Settings?.GetCurrentLanguage?.()
+    || navLang
+    || "en";
+
+  const lang = normalizeLanguage(rawLang);
   cachedLang = lang;
   return lang;
 };
@@ -71,6 +86,12 @@ const t = (key: string, originalString: string): string => {
 
   // Return translation if exists, otherwise return original text
   return LANGS[lang]?.strings?.[key] ?? originalString;
+};
+
+export const localizedSourceLabel = (source: GameSource): string => {
+  if (source === "nonSteam") return t("SOURCE_NON_STEAM", "Non-Steam");
+  if (source === "steam") return "Steam";
+  return t("SOURCE_UNKNOWN", "Unknown source");
 };
 
 export default t;
