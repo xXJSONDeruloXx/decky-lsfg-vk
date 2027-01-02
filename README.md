@@ -44,9 +44,11 @@ Decky LSFG-VK is a Decky plugin that streamlines the installation of **lsfg-vk**
 
 ### Optional Hexagon frame generation (ARM64)
 
-On compatible Snapdragon handhelds, enable **NPU-assisted frame generation** under a game's **Workarounds** and restart the game. Choose 2x, 3x or 4x. Auto-adjust multiplier lowers it if fewer than 70% of requested intermediate frames are submitted over three seconds. Turn it off to keep a fixed multiplier and skip late frames. Disable any other frame generation feature first.
+On compatible Snapdragon handhelds, disable other frame generation features, enable **NPU-assisted frame generation** under a game's **Workarounds** and restart the game. Under **Output mode**, choose **Adaptive 60 FPS**, **Adaptive 90 FPS** or **Adaptive 120 FPS** to vary the number of intermediate frames as the game speed changes. Targets apply per game and can be changed live. Output is limited to 4× the source FPS and depends on hardware load. Games already above the target keep their original frame rate.
 
-The GitHub release ZIP includes the [Hexagon runtime](native/hexagon/README.md). This experimental backend requires system FastRPC access and your own Lossless Scaling DLLs for the selected mode. It supports SDR up to 1920×1080 in native Steam profiles. Flatpak profiles continue to use lsfg-vk.
+**Multiplier** remains the default. Choose 2×, 3× or 4×. Auto-adjust multiplier lowers it if fewer than 70% of requested intermediate frames are submitted over three seconds. Turn it off to keep a fixed multiplier and skip late frames.
+
+The GitHub release ZIP includes the [Hexagon runtime](native/hexagon/README.md). This experimental backend requires system FastRPC access and your own Lossless Scaling DLLs for the selected mode. It supports SDR up to 1920×1080 in native Steam profiles. Flatpak profiles continue to use lsfg-vk. LSFG 3.1 automatically selects Tier 2 or Tier 1 according to workload when both DLLs are available. You can pin either backend per game. LSFG 4 uses Tier 1.
 
 ## Feedback and Support
 
