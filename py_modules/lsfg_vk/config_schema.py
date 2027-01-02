@@ -1,6 +1,7 @@
 """Small adapter for the upstream lsfg-vk v2 configuration format."""
 
 import json
+import re
 import tomllib
 from typing import Any, Dict, TypedDict
 
@@ -22,6 +23,9 @@ PROFILE_DEFAULTS: Dict[str, Any] = {
     "active_in": [],
     "pacing_mode": "vsync",
     "multiplier": 2,
+    "hexagon_auto": True,
+    "target_fps": 0,
+    "hexagon_mode": "auto31",
     "flow_scale": 0.8,
     "performance_mode": False,
     "override_present_mode": True,
@@ -32,6 +36,9 @@ PROFILE_DEFAULTS: Dict[str, Any] = {
 }
 GLOBAL_DEFAULTS: Dict[str, Any] = {"dll": "", "no_fp16": False, "debug_log": False}
 DEBUG_LOG_FILE = "~/.local/state/lsfg-vk/lsfg-vk.log"
+# lsfg-vk rejects unknown TOML keys. Keep the Decky-only override in the
+# matching profile as a comment so a GPU fallback can read the same file.
+FIXED_RATE_MARKER = "# decky: hexagon_auto = false"
 
 MODELS = ("default", "lsfg-4.0", "lsfg-3.1")
 COLOR_SPACES = ("srgb", "hdr10", "scrgb", "dcip3")
@@ -94,11 +101,15 @@ class ConfigurationManager:
         result["multiplier"] = int(result["multiplier"])
         if result["multiplier"] < 1:
             raise ValueError("multiplier must be 1 or greater")
+        target = result["target_fps"]
+        if type(target) is not int or target not in (0, 60, 90, 120):
+            raise ValueError("target_fps must be 0, 60, 90 or 120")
         result["flow_scale"] = float(result["flow_scale"])
         if not 0.25 <= result["flow_scale"] <= 1.0:
             raise ValueError("flow_scale must be between 0.25 and 1.0")
         for name, allowed in (
             ("model", MODELS),
+            ("hexagon_mode", ("auto31", "tier2", "hybrid31", "hybrid4")),
             ("color_space", COLOR_SPACES),
             ("transfer_function", TRANSFER_FUNCTIONS),
         ):
@@ -109,6 +120,7 @@ class ConfigurationManager:
             "no_fp16",
             "debug_log",
             "performance_mode",
+            "hexagon_auto",
             "override_present_mode",
             "preserve_swapchain_image_count",
         ):
@@ -141,6 +153,12 @@ class ConfigurationManager:
                 f"preserve_swapchain_image_count = {_toml_value(config['preserve_swapchain_image_count'])}",
             ])
             if layer_v21:
+                if config["hexagon_mode"] != "auto31":
+                    lines.append(f"# decky: hexagon_mode = {_toml_value(config['hexagon_mode'])}")
+                if not config["hexagon_auto"]:
+                    lines.append(FIXED_RATE_MARKER)
+                if config["target_fps"]:
+                    lines.append(f"# decky: target_fps = {config['target_fps']}")
                 lines.extend(
                     f"{key} = {_toml_value(config[key])}"
                     for key in V21_PROFILE_KEYS
@@ -150,6 +168,9 @@ class ConfigurationManager:
 
     @staticmethod
     def parse_toml_content_multi_profile(content: str) -> ProfileData:
+        content = re.sub(r"(?m)^" + re.escape(FIXED_RATE_MARKER) + r"\r?$", "hexagon_auto = false", content)
+        content = re.sub(r'(?m)^# decky: (hexagon_mode = "(?:tier2|hybrid31|hybrid4)")\r?$', r"\1", content)
+        content = re.sub(r"(?m)^# decky: (target_fps = (?:60|90|120))\r?$", r"\1", content)
         data = tomllib.loads(content)
         version = data.get("version")
         if version != 2:

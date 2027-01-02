@@ -32,6 +32,7 @@ export function NowPlayingTab({
       <GameConfigurationControls
         config={config}
         onConfigChange={onConfigChange}
+        workaroundTarget={game}
         showWorkarounds={false}
       />
     </Focusable>

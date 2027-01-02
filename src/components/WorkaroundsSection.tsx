@@ -2,11 +2,13 @@ import { ButtonItem, Field, PanelSectionRow, SliderField, ToggleField } from "@d
 import { useEffect, useState } from "react";
 import { RiArrowDownSFill, RiArrowUpSFill } from "react-icons/ri";
 import { usePerAppWorkarounds } from "../hooks/usePerAppWorkarounds";
+import { useCapabilities } from "../hooks/useCapabilities";
 import t from "../i18n/i18n";
 import type { WorkaroundField } from "../hooks/usePerAppWorkarounds";
 
 interface WorkaroundsSectionProps {
   appId: string;
+  onNpuChange?: (value: boolean) => void;
   nonSteam: boolean;
   onRepair?: () => Promise<boolean>;
 }
@@ -77,11 +79,15 @@ function usePersistentCollapsed() {
   return [collapsed, () => setCollapsed((value) => !value)] as const;
 }
 
-export function WorkaroundsSection({ appId, nonSteam, onRepair }: WorkaroundsSectionProps) {
+export function WorkaroundsSection({ appId, nonSteam, onRepair, onNpuChange }: WorkaroundsSectionProps) {
   const [collapsed, toggleCollapsed] = usePersistentCollapsed();
+  const capabilities = useCapabilities();
   const { status, snapshot, refresh, update, error } = usePerAppWorkarounds(appId, nonSteam);
   const [repairing, setRepairing] = useState(false);
   const state = snapshot?.state;
+  useEffect(() => {
+    onNpuChange?.(Boolean(state?.useHexagon));
+  }, [onNpuChange, state?.useHexagon]);
   const controlsDisabled = status !== "ready" || state === undefined || snapshot?.wrapperOwned !== true || snapshot.integrationInstalled !== true;
   const [fpsValue, setFpsValue] = useState<number | null>(null);
   const effectiveFpsValue = fpsValue ?? state?.dxvkFrameRate ?? 0;
@@ -194,6 +200,19 @@ export function WorkaroundsSection({ appId, nonSteam, onRepair }: WorkaroundsSec
               disabled={controlsDisabled}
             />
           </PanelSectionRow>
+          {capabilities?.hexagon_arm64 && (
+            <PanelSectionRow>
+              <ToggleField
+                label={t("CONFIG_HEXAGON", "NPU-assisted frame generation")}
+                description={capabilities?.hexagon_bundled
+                  ? t("CONFIG_HEXAGON_DESC", "For Qualcomm Hexagon v73 and compatible Snapdragon chips (e.g. 8 Gen 2, 8 Gen 3, 8 Elite). Requires FastRPC. Supports SDR up to 1080p and 4×. Choose a multiplier or adaptive 60/90/120 FPS. Disable other frame generation features. Restart the game after toggling.")
+                  : t("CONFIG_HEXAGON_MISSING", "This build is missing the Hexagon runtime.")}
+                checked={Boolean(state?.useHexagon)}
+                disabled={controlsDisabled || (!state?.useHexagon && !capabilities?.hexagon_bundled)}
+                onChange={(value) => void update("useHexagon", value)}
+              />
+            </PanelSectionRow>
+          )}
           {TOGGLE_ROWS.map((row) => (
             <PanelSectionRow key={row.field}>
               <ToggleField

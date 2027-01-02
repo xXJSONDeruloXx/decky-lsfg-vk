@@ -9,6 +9,7 @@ from .configuration import ConfigurationService
 from .flatpak_profile_service import FlatpakProfileService
 from .flatpak_service import FlatpakService
 from .installation import InstallationService
+from .hexagon_status import read_hexagon_status
 from .launchers import launch_options_managed
 from .runtime_service import RuntimeService
 from .steam_service import SteamService
@@ -91,12 +92,20 @@ class Plugin:
     async def get_workaround_state(self, appid: str):
         return self.wrapper_service.get(appid)
 
+    async def get_hexagon_status(self, appid: str):
+        return read_hexagon_status(self.wrapper_service.user_home, appid)
+
     async def get_capabilities(self):
         try:
             return {
                 "success": True,
                 "error": None,
                 **capabilities.describe(),
+                "hexagon_arm64": capabilities.host_is_aarch64(),
+                "hexagon_bundled": all(
+                    (self.wrapper_service.HEXAGON_DIR / name).is_file()
+                    for name in ("launch", "probe", "libdecky_hexagon.so", "libthorflow_skel.so", "layer.json")
+                ),
                 "default_workaround_state": self.wrapper_service.default_state(),
             }
         except Exception as error:
@@ -158,6 +167,12 @@ class Plugin:
             ("flatpak", "Flatpak ownership state", self.flatpak_service.ownership_path),
             ("debug_log", "lsfg-vk debug log", self.configuration_service.debug_log_path),
         )
+        if capabilities.host_is_aarch64():
+            cache = self.wrapper_service.user_home / ".cache/decky-hexagon"
+            files += (
+                ("debug_log_hexagon_probe", "Hexagon NPU probe", cache / "probe.log"),
+                ("debug_log_hexagon_runtime", "Hexagon NPU frames", cache / "runtime.log"),
+            )
         try:
             prepared = list(self.flatpak_service._read_state()["prepared_apps"])
         except Exception:

@@ -50,6 +50,27 @@ export interface GlobalConfig {
   debug_log?: boolean;
 }
 
+export interface HexagonStatus {
+  state: "idle" | "active" | "ready" | "off" | "starting" | "waiting";
+  model?: "3.1" | "4";
+  rate?: number;
+  target?: number;
+  target_fps?: 60 | 90 | 120;
+  tier?: 1 | 2;
+  refresh_hz?: number;
+  timed?: boolean;
+  relative?: boolean;
+  flow_percent?: number;
+  source?: number;
+  submitted?: number;
+  frame_ms?: number;
+  worst_ms?: number;
+  low_fps?: number;
+  generated?: number;
+}
+
+export const getHexagonStatus = callable<[string], HexagonStatus>("get_hexagon_status");
+
 export interface WorkaroundState {
   dxvkFrameRate: number;
   disableGamescopeWsi: boolean;
@@ -57,6 +78,7 @@ export interface WorkaroundState {
   disableSteamdeckMode: boolean;
   disableVkbasalt: boolean;
   enableZink: boolean;
+  useHexagon?: boolean;
 }
 
 export interface WorkaroundStateResult extends ApiResult {
@@ -183,6 +205,8 @@ export const setWorkaroundState = callable<[
 export const removeWorkaroundState = callable<[string], WorkaroundStateResult>("remove_workaround_state");
 export const getWorkaroundApps = callable<[], WorkaroundAppsResult>("get_workaround_apps");
 export interface Capabilities extends ApiResult {
+  hexagon_arm64?: boolean;
+  hexagon_bundled?: boolean;
   gamescope_version?: string | null;
   gamescope_wsi_ready?: boolean;
   default_workaround_state?: WorkaroundState;

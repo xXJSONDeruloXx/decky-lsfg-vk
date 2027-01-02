@@ -40,6 +40,12 @@ jobs:
           chmod +x "$RUNNER_TEMP/decky"
           "$RUNNER_TEMP/decky" plugin build . --output-path "$RUNNER_TEMP/out"
           mv "$RUNNER_TEMP/out/Decky LSFG-VK.zip" Decky.LSFG-VK.zip
+      - name: Bundle the ARM64 Hexagon runtime
+        run: |
+          echo 'ziglang==0.13.0 --hash=sha256:3ce0c9f16547e5d61b32e0d226926e9a2552ef4b91fccf7ab5ea1a623a77824b' > "$RUNNER_TEMP/zig.txt"
+          python -m pip install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/zig.txt"
+          export ZIG="$(python -c 'import pathlib, ziglang; print(pathlib.Path(ziglang.__file__).with_name("zig"))')"
+          python native/hexagon/package.py "$RUNNER_TEMP/hexagon" --bundle Decky.LSFG-VK.zip
       - name: Verify plugin files and bundled lsfg-vk archives
         run: |
           set -o pipefail
@@ -50,6 +56,21 @@ jobs:
           cmp package.json "$root/package.json"
           test -s "$root/dist/index.js"
           test -s "$root/main.py"
+          for file in launch probe layer.json libdecky_hexagon.so libthorflow_skel.so; do
+            test -s "$root/bin/hexagon/$file"
+          done
+          for dir in "$root/bin/hexagon" "$root/bin/hexagon/hybrid"; do
+            test -x "$dir/probe"
+            test -s "$dir/libthorflow_skel.so"
+            test -s "$dir/libdecky_hexagon.so"
+          done
+          test -s "$root/source/lsfg-hexagon/LICENSE"
+          test -s "$root/source/lsfg-hexagon/THIRD_PARTY_NOTICES.md"
+          test -s "$root/source/lsfg-hexagon/LICENSES/BacterIA-MIT.txt"
+          test -s "$root/source/hexagon/CREDITS.md"
+          test -s "$root/source/hexagon/lsfg_api.h"
+          test -s "$root/source/hexagon/build_dsp.py"
+          test -s "$root/source/hexagon/hybrid/pyramid.h"
           jq -r '.remote_binary[] | "\(.sha256hash)  \(.name)"' package.json |
             (cd "$root/bin" && sha256sum -c -)
           sha256sum Decky.LSFG-VK.zip >> "$GITHUB_STEP_SUMMARY"

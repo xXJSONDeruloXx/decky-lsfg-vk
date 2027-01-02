@@ -1,0 +1,162 @@
+#!/bin/sh
+# Launched as the Steam user, only for games which opted in.
+dir=$(dirname "$0")
+dll=${DECKY_FG_DLL:-$1}
+shift
+fallback() {
+    printf '[Decky Hexagon] %s\n' "$1" >&2
+    shift
+    exec "$@"
+}
+
+[ "$(uname -m)" = aarch64 ] || fallback "Requires native ARM64" "$@"
+cache="$HOME/.cache/decky-hexagon"
+(umask 077 && mkdir -p "$cache") || fallback "Cannot create cache" "$@"
+printf '%s\n' "Waiting for Vulkan layer" >"$cache/runtime.log"
+printf '%s\n' "Probe skipped" >"$cache/probe.log"
+case "${VELA_NPUFG:-0}:${VELA_FG:-0}" in
+    0:0) ;;
+    *) exec env DISABLE_LSFGVK=1 "$@" ;;
+esac
+# VELA_NPU (FSR) and VELA_NPUSR (Universal SR) are upscalers. At wrapper
+# entry this game hasn't opened either one yet, so avoid unrelated clients.
+if grep -Eq '"active_clients"[[:space:]]*:[[:space:]]*[1-9]' /run/vela-npu/diag/status.json 2>/dev/null; then
+    echo "Vela has priority. Keeping GPU frame generation." >"$cache/runtime.log"
+    exec "$@"
+fi
+unset DECKY_FG_HYBRID_SOCKET
+mode=auto31
+case "${SteamAppId:-}" in
+    ''|*[!0-9]*) ;;
+    *) if [ -r "${LSFGVK_CONFIG:-}" ]; then
+        mode=$(awk -v app="$SteamAppId" '
+            /^\[/ { selected=0 }
+            /^active_in = \[/ { selected=index($0, "\"" app "\"") }
+            selected && /^# decky: hexagon_mode = "(tier2|hybrid31|hybrid4)"\r?$/ {
+                gsub(/["\r]/, "", $5); print $5; exit
+            }' "$LSFGVK_CONFIG")
+    fi ;;
+esac
+[ -r "$dll" ] || dll="$HOME/.local/share/Steam/steamapps/common/Lossless Scaling/Lossless.dll"
+case "$mode" in
+    hybrid31|hybrid4)
+        dir="$dir/hybrid"
+        DECKY_FG_VK_DLL="$(dirname "$dll")/lsfg-vk.dll"
+        DECKY_FG_MODEL=3.1
+        if [ "$mode" = hybrid4 ]; then
+            export DECKY_FG_DLL31="$dll"
+            dll="$DECKY_FG_VK_DLL"
+            DECKY_FG_MODEL=4
+        fi
+        export DECKY_FG_MODEL DECKY_FG_VK_DLL
+        ;;
+esac
+[ -r "$dll" ] || {
+    echo "Model DLL missing, keeping GPU settings" >"$cache/probe.log"
+    exec "$@"
+}
+for file in layer.json libdecky_hexagon.so libthorflow_skel.so probe; do
+    [ -r "$dir/$file" ] || fallback "Missing $file" "$@"
+done
+# Only expose DSP paths and the experimental layer to this game's child process.
+adsp="$dir;/usr/lib/rfsa/adsp;/run/host/usr/lib/rfsa/adsp;${ADSP_LIBRARY_PATH:-}"
+dsp="$dir;/usr/lib/rfsa/adsp;/run/host/usr/lib/rfsa/adsp;${DSP_LIBRARY_PATH:-}"
+probe="$dir/probe"
+if [ ! -x "$probe" ]; then
+    probe=/lib/ld-linux-aarch64.so.1
+fi
+run_probe() {
+    if [ "$probe" = "$dir/probe" ]; then
+        timeout 12 "$probe"
+    else
+        timeout 12 "$probe" "$dir/probe"
+    fi
+}
+check_model() (
+    export ADSP_LIBRARY_PATH="$adsp" DSP_LIBRARY_PATH="$dsp"
+    export DECKY_FG_DIR="$dir" DECKY_FG_CACHE="$cache" DECKY_FG_DLL="$dll"
+    run_probe
+)
+if ! resources=$(check_model 2>"$cache/probe.log"); then
+    if [ "$mode" = hybrid4 ] && [ -r "$DECKY_FG_DLL31" ]; then
+        dll="$DECKY_FG_DLL31"
+        export DECKY_FG_MODEL=3.1
+        echo "LSFG 4 probe failed, trying Tier 1 LSFG 3.1" >>"$cache/probe.log"
+        resources=$(check_model 2>>"$cache/probe.log") || fallback "Both model probes failed" "$@"
+    else
+        fallback "Probe failed, keeping GPU settings. See $cache/probe.log" "$@"
+    fi
+fi
+# Read only the two bounded numeric fields printed by the successful probe.
+detected=73
+export DECKY_FG_VTCM=4 DECKY_FG_HVX=4
+while read -r tag mib hvx; do
+    case "$tag:$mib:$hvx" in
+        decky_arch:75:73|decky_arch:79:73) detected=$mib ;;
+        decky_resources:[48]:[1-6]) DECKY_FG_VTCM=$mib; DECKY_FG_HVX=$hvx ;;
+    esac
+done <<EOF
+$resources
+EOF
+printf 'VTCM cap %s MiB, HVX worker limit %s\n' "$DECKY_FG_VTCM" "$DECKY_FG_HVX" >>"$cache/probe.log"
+# Bootstrap with V73. Never try a higher ISA based on the phone name,
+# a cached log or an environment override. Verify each helper separately.
+select_dsp() (
+    base=$1
+    variant="$base/v$detected"
+    if [ "$detected" != 73 ] && [ "${DECKY_FG_FORCE_V73:-0}" != 1 ] &&
+       [ -r "$variant/libthorflow_skel.so" ]; then
+        if [ "$base" != "$dir" ]; then export DECKY_FG_MODEL=3.1; fi
+        dir=$base
+        probe="$base/probe"
+        [ -x "$probe" ] || probe=/lib/ld-linux-aarch64.so.1
+        adsp="$variant;$base;$adsp"
+        dsp="$variant;$base;$dsp"
+        if check=$(check_model 2>>"$cache/probe.log") &&
+           printf '%s\n' "$check" | awk -v arch="$detected" '
+               $0 == "decky_arch " arch " " arch { ok=1 }
+               END { exit !ok }'; then
+            printf '%s\n' "$variant"
+            exit 0
+        fi
+        echo "V$detected verification failed for $base, using V73" >>"$cache/probe.log"
+    fi
+    printf '%s\n' "$base"
+)
+selected=$(select_dsp "$dir")
+if [ "$selected" != "$dir" ]; then
+    adsp="$selected;$adsp"
+    dsp="$selected;$dsp"
+fi
+echo "DSP selected: $selected" >>"$cache/probe.log"
+export ADSP_LIBRARY_PATH="$adsp" DSP_LIBRARY_PATH="$dsp"
+export DECKY_FG_DIR="$dir" DECKY_FG_CACHE="$cache" DECKY_FG_DLL="$dll"
+export DISABLE_LSFGVK=1
+export VK_ADD_LAYER_PATH="$dir${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
+if [ -n "${VK_LAYER_PATH:-}" ]; then
+    export VK_LAYER_PATH="$dir:$VK_LAYER_PATH"
+fi
+export VK_INSTANCE_LAYERS="${VK_INSTANCE_LAYERS:+$VK_INSTANCE_LAYERS:}VK_LAYER_DECKY_hexagon"
+if [ "$probe" = "$dir/probe" ]; then
+    set -- "$probe" --launch "$@"
+else
+    set -- "$probe" "$dir/probe" --launch "$@"
+fi
+# An idle listener costs no DSP session. Keep the primary command intact.
+case "$mode" in
+    auto31|"")
+        standby="$dir/hybrid"
+        shader="$(dirname "$dll")/lsfg-vk.dll"
+        if [ -r "$shader" ] && [ -r "$standby/libthorflow_skel.so" ] && [ -r "$standby/probe" ]; then
+            export DECKY_FG_VK_DLL="$shader"
+            DECKY_FG_STANDBY_DIR=$(select_dsp "$standby")
+            export DECKY_FG_STANDBY_DIR
+            echo "Standby DSP selected: $DECKY_FG_STANDBY_DIR" >>"$cache/probe.log"
+            if [ -x "$standby/probe" ]; then
+                set -- "$standby/probe" --standby "$@"
+            elif [ -x /lib/ld-linux-aarch64.so.1 ]; then
+                set -- /lib/ld-linux-aarch64.so.1 "$standby/probe" --standby "$@"
+            fi
+        fi ;;
+esac
+exec "$@"

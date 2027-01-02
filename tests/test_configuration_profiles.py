@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import tomllib
 import types
 import unittest
 from pathlib import Path
@@ -29,6 +30,55 @@ class ConfigurationProfileTests(unittest.TestCase):
 
     def tearDown(self):
         self.tempdir.cleanup()
+
+    def test_hybrid_modes(self):
+        modes = {"11": "hybrid4", "22": "hybrid31", "33": "tier2", "44": "auto31"}
+        for app, mode in modes.items():
+            config = {"hexagon_mode": mode, "model": "lsfg-3.1", "hexagon_auto": False}
+            self.assertTrue(self.service.update_game_config(app, app, config)["success"])
+        for profile in tomllib.loads(self.service.config_file_path.read_text(encoding="utf8"))["profile"]:
+            self.assertNotIn("hexagon_mode", profile)
+        for game in self.service.get_game_configs()["games"]:
+            self.assertEqual(game["config"]["hexagon_mode"], modes[game["appid"]])
+            self.assertEqual(game["config"]["model"], "lsfg-3.1")
+            self.assertFalse(game["config"]["hexagon_auto"])
+        with self.assertRaises(ValueError):
+            ConfigurationManager.validate_config({"hexagon_mode": "other"})
+
+    def test_adaptive_fps_round_trip_and_gpu_fallback(self):
+        targets = {"11": 60, "22": 120, "33": 0, "44": 90}
+        for app, fps in targets.items():
+            config = {"multiplier": 2, "hexagon_auto": False}
+            if fps:
+                config["target_fps"] = fps
+            self.assertTrue(self.service.update_game_config(app, app, config)["success"])
+        content = self.service.config_file_path.read_text(encoding="utf8")
+        self.assertEqual(content.count("# decky: target_fps"), 3)
+        for profile in tomllib.loads(content)["profile"]:
+            self.assertNotIn("target_fps", profile)
+            self.assertEqual(profile["multiplier"], 2)
+        games = {game["appid"]: game["config"] for game in self.service.get_game_configs()["games"]}
+        self.assertEqual({app: cfg["target_fps"] for app, cfg in games.items()}, targets)
+        self.assertFalse(games["11"]["hexagon_auto"])
+        games["11"]["target_fps"] = 0
+        self.assertTrue(self.service.update_game_config("11", "11", games["11"])["success"])
+        self.assertNotIn("target_fps = 60", self.service.config_file_path.read_text(encoding="utf8"))
+        for invalid in (False, 60.5, "120", 100, -1, None):
+            with self.assertRaises(ValueError):
+                ConfigurationManager.validate_config({"target_fps": invalid})
+
+    def test_fixed_hexagon_multiplier_is_per_game_and_gpu_compatible(self):
+        self.assertTrue(self.service.update_game_config("11", "Fixed", {"multiplier": 3, "hexagon_auto": False})["success"])
+        self.assertTrue(self.service.update_game_config("22", "Auto", {"multiplier": 4})["success"])
+        text = self.service.config_file_path.read_text(encoding="utf-8")
+        for profile in tomllib.loads(text)["profile"]:
+            self.assertNotIn("hexagon_auto", profile)
+        games = {g["appid"]: g["config"] for g in self.service.get_game_configs()["games"]}
+        self.assertFalse(games["11"]["hexagon_auto"])
+        self.assertTrue(games["22"]["hexagon_auto"])
+        self.assertEqual(games["11"]["multiplier"], 3)
+        self.assertTrue(self.service.update_game_config("11", "Fixed", {**games["11"], "hexagon_auto": True})["success"])
+        self.assertNotIn("hexagon_auto", self.service.config_file_path.read_text(encoding="utf-8"))
 
     def test_selector_only_profile_survives_round_trip(self):
         content = """version = 2
