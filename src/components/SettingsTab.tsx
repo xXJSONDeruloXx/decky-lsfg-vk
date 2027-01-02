@@ -41,7 +41,7 @@ export function SettingsTab(props: SettingsTabProps) {
   const branchSetupIncomplete = Boolean(
     setupIncomplete && steamBranchStatus?.installed && steamBranchStatus.needs_switch,
   );
-  const selectedBranch = steamBranchStatus?.selected_branch || "the current";
+  const selectedBranch = steamBranchStatus?.selected_branch || t("SETTINGS_CURRENT_BRANCH_FALLBACK", "the current");
   const targetBranch = steamBranchStatus?.target_branch || "lsfg-vk";
   const buttonLabel = isInstalling
     ? t("INSTALL_INSTALLING", "Installing...")
@@ -53,7 +53,7 @@ export function SettingsTab(props: SettingsTabProps) {
 
   return (
     <>
-      <PanelSection title="Settings">
+      <PanelSection title={t("SETTINGS_TITLE", "Settings")}>
         {setupIncomplete && (
           <PanelSectionRow>
             <div
@@ -68,12 +68,18 @@ export function SettingsTab(props: SettingsTabProps) {
                 color: "#ffd7d7",
               }}
             >
-              <div style={{ fontWeight: 600 }}>Setup incomplete</div>
+              <div style={{ fontWeight: 600 }}>{t("SETTINGS_SETUP_INCOMPLETE", "Setup incomplete")}</div>
               <div style={{ marginTop: "6px", lineHeight: 1.35 }}>
                 {branchSetupIncomplete ? (
-                  <>Lossless Scaling is on <strong>{selectedBranch}</strong>. Select the <strong>{targetBranch}</strong> branch before launching games.</>
+                  <>
+                    {t("SETTINGS_BRANCH_MISMATCH_PREFIX", "Lossless Scaling is on")}{" "}
+                    <strong>{selectedBranch}</strong>
+                    {t("SETTINGS_BRANCH_MISMATCH_MID", ". Select the")}{" "}
+                    <strong>{targetBranch}</strong>{" "}
+                    {t("SETTINGS_BRANCH_MISMATCH_SUFFIX", "branch before launching games.")}
+                  </>
                 ) : (
-                  <>Lossless Scaling is installed, but its LSFG-VK runtime is not ready yet.</>
+                  <>{t("SETTINGS_RUNTIME_NOT_READY", "Lossless Scaling is installed, but its LSFG-VK runtime is not ready yet.")}</>
                 )}
               </div>
               {branchSetupIncomplete && (
@@ -81,7 +87,7 @@ export function SettingsTab(props: SettingsTabProps) {
                   onClick={showBranchSetupModal}
                   style={{ width: "100%", marginTop: "10px" }}
                 >
-                  Learn more
+                  {t("SETTINGS_LEARN_MORE", "Learn more")}
                 </DialogButton>
               )}
             </div>
@@ -90,7 +96,7 @@ export function SettingsTab(props: SettingsTabProps) {
         <PanelSectionRow>
           <Field
             label="Lossless Scaling"
-            description={losslessScalingInstalled ? "Installed" : losslessScalingStatus || "Not installed"}
+            description={losslessScalingInstalled ? t("FLATPAK_INSTALLED", "Installed") : losslessScalingStatus || t("FLATPAK_NOT_INSTALLED", "Not installed")}
           />
         </PanelSectionRow>
         <PanelSectionRow>
@@ -99,7 +105,7 @@ export function SettingsTab(props: SettingsTabProps) {
         {steamBranchStatus?.installed && !setupIncomplete && (
           <PanelSectionRow>
             <Field
-              label="Steam branch"
+              label={t("SETTINGS_STEAM_BRANCH", "Steam branch")}
               description={`${steamBranchStatus.selected_branch || "public"}${steamBranchStatus.needs_switch ? ` - ${steamBranchStatus.message}` : ""}`}
             />
           </PanelSectionRow>
@@ -116,27 +122,27 @@ export function SettingsTab(props: SettingsTabProps) {
       </PanelSection>
       {isInstalled && (
         <>
-          <PanelSection title="Global settings">
+          <PanelSection title={t("SETTINGS_GLOBAL_TITLE", "Global settings")}>
             <PanelSectionRow>
               <ToggleField
-                label="FP16 Acceleration"
+                label={t("SETTINGS_FP16_ACCELERATION", "FP16 Acceleration")}
                 checked={!globalConfig.no_fp16}
                 onChange={(value) => void onGlobalConfigChange({ ...globalConfig, no_fp16: !value })}
               />
             </PanelSectionRow>
             <PanelSectionRow>
               <ToggleField
-                label="Debug log"
-                description="Saves lsfg-vk's log for bug reports. Shown in the config file tab."
+                label={t("SETTINGS_DEBUG_LOG", "Debug log")}
+                description={t("SETTINGS_DEBUG_LOG_DESC", "Saves lsfg-vk's log for bug reports. Shown in the config file tab.")}
                 checked={globalConfig.debug_log === true}
                 onChange={(value) => void onGlobalConfigChange({ ...globalConfig, debug_log: value })}
               />
             </PanelSectionRow>
           </PanelSection>
-          <PanelSection title="Advanced">
+          <PanelSection title={t("SETTINGS_ADVANCED_TITLE", "Advanced")}>
             <PanelSectionRow>
               <ToggleField
-                label="Show config file tab"
+                label={t("SETTINGS_SHOW_CONFIG_FILE_TAB", "Show config file tab")}
                 checked={showDebugTab}
                 onChange={onShowDebugTabChange}
               />

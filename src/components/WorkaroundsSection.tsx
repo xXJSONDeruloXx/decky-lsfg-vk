@@ -148,31 +148,31 @@ export function WorkaroundsSection({ appId, nonSteam, onRepair }: WorkaroundsSec
         <>
           {status === "loading" && (
             <PanelSectionRow>
-              <Field label="Reading launch options..." />
+              <Field label={t("WORKAROUNDS_READING_LAUNCH_OPTIONS", "Reading launch options...")} />
             </PanelSectionRow>
           )}
           {status === "error" && (
             <>
               <PanelSectionRow>
                 <Field
-                  label="Launch options unavailable"
-                  description={error || "Steam did not provide readable launch options."}
+                  label={t("WORKAROUNDS_LAUNCH_OPTIONS_UNAVAILABLE", "Launch options unavailable")}
+                  description={error || t("WORKAROUNDS_LAUNCH_OPTIONS_UNAVAILABLE_DESC", "Steam did not provide readable launch options.")}
                 />
               </PanelSectionRow>
               <PanelSectionRow>
-                <ButtonItem layout="below" onClick={() => void refresh()}>Retry</ButtonItem>
+                <ButtonItem layout="below" onClick={() => void refresh()}>{t("COMMON_RETRY", "Retry")}</ButtonItem>
               </PanelSectionRow>
             </>
           )}
           {status === "ready" && snapshot && (!snapshot.wrapperOwned || !snapshot.integrationInstalled) && (
             <>
               <PanelSectionRow>
-                <Field label="Wrapper needs to be reinstalled" />
+                <Field label={t("WORKAROUNDS_WRAPPER_NEEDS_REINSTALL", "Wrapper needs to be reinstalled")} />
               </PanelSectionRow>
               {onRepair && (
                 <PanelSectionRow>
                   <ButtonItem layout="below" disabled={repairing} onClick={() => void handleRepair()}>
-                    {repairing ? "Reinstalling..." : "Reinstall wrapper"}
+                    {repairing ? t("WORKAROUNDS_REINSTALLING", "Reinstalling...") : t("WORKAROUNDS_REINSTALL_WRAPPER", "Reinstall wrapper")}
                   </ButtonItem>
                 </PanelSectionRow>
               )}

@@ -1,6 +1,7 @@
 import { Focusable } from "@decky/ui";
 import type { FlatpakApp, LsfgConfig } from "../api/lsfgApi";
 import type { GameTarget } from "../utils/gameTargets";
+import t from "../i18n/i18n";
 import { ConfigurationSection } from "./ConfigurationSection";
 import { FpsMultiplierControl } from "./FpsMultiplierControl";
 import { NowPlayingSummary } from "./NowPlayingSummary";
@@ -25,10 +26,14 @@ export function FlatpakNowPlayingTab({ app, launcher, onConfigChange }: Props) {
       <NowPlayingSummary
         title={launcher?.name || app.app_name}
         details={[
-          launcher ? (launcher.source === "nonSteam" ? "Steam shortcut" : "Steam") : "Flatpak",
-          launcher && launcher.name !== app.app_name ? `Running in ${app.app_name}` : null,
+          launcher
+            ? (launcher.source === "nonSteam" ? t("NOW_PLAYING_STEAM_SHORTCUT", "Steam shortcut") : "Steam")
+            : "Flatpak",
+          launcher && launcher.name !== app.app_name
+            ? t("NOW_PLAYING_RUNNING_IN", "Running in {app}").replace("{app}", app.app_name)
+            : null,
           launcher ? "Flatpak" : null,
-          `Controls: ${app.app_name} profile`,
+          t("NOW_PLAYING_CONTROLS_PROFILE", "Controls: {name} profile").replace("{name}", app.app_name),
         ].filter((detail): detail is string => detail !== null)}
       />
       <FpsMultiplierControl config={app.config} onConfigChange={changeConfig} />
