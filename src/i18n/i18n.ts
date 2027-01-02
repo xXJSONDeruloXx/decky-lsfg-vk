@@ -1,7 +1,7 @@
 import type { GameSource } from "../utils/gameTargets";
 // languages.json build via CI build
 // to generate for localhost/dev, run `build_i18n_json.sh` script
-import * as languages from "./languages.json";
+import languages from "./languages.json";
 
 type LanguageStrings = Record<string, string>;
 type Language = { name: string; strings?: LanguageStrings };
@@ -11,7 +11,7 @@ type LanguageData = {
   [language: string]: LanguageStrings | Record<string, Language> | Record<string, string>;
 };
 
-const languageData = languages as unknown as LanguageData;
+const languageData = ((languages as unknown as { default?: LanguageData }).default ?? languages) as unknown as LanguageData;
 const steamLanguageMap = languageData.steam_language_map;
 
 const normalizeLanguage = (language: string): string => {
