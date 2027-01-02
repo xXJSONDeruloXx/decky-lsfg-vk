@@ -34,20 +34,36 @@ export function HexagonStatusPanel({ appId, enabled }: { appId: string; enabled:
   const color = active ? "#6ee7ae" : ["off", "idle"].includes(state) ? "#b0c2d1" : "#ffd18b";
   const [key, fallback] = labels[state];
   const reduced = active && (sample?.rate ?? 0) < (sample?.target ?? 0);
-  const fps = active && sample?.source !== undefined && sample.submitted !== undefined
+  const fps = (active || sample?.target_fps) && sample?.source !== undefined && sample.submitted !== undefined
     ? `${Math.round(sample.source)} → ${Math.round(sample.submitted)} FPS` : null;
 
   return (
     <PanelSectionRow>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between",
-        width: "100%", gap: 6, fontSize: 13, lineHeight: "20px", whiteSpace: "nowrap" }}>
+        width: "100%", flexWrap: "wrap", columnGap: 6, fontSize: 13, lineHeight: "20px", whiteSpace: "nowrap" }}>
         <span style={{ color, overflow: "hidden", textOverflow: "ellipsis" }}>
-          ● NPU {t(key, fallback)}
-          {active && sample?.rate && (
+          ● {sample?.tier ? `Tier ${sample.tier}` : "NPU"} {t(key, fallback)}
+          {sample?.target_fps ? (
+            <span style={{ color: reduced ? "#ffd18b" : undefined }}> {reduced ? "↓" : ""}{t("HEX_TARGET", "Target")} {Math.min(sample.target_fps, sample.refresh_hz ?? sample.target_fps)}</span>
+          ) : active && sample?.rate && (
             <span style={{ color: reduced ? "#ffd18b" : undefined }}> {reduced ? "↓" : ""}{sample.rate}×</span>
           )}
         </span>
         {fps && <span style={{ fontVariantNumeric: "tabular-nums" }}>{fps}</span>}
+        {sample?.frame_ms !== undefined && (
+          <span style={{ width: "100%", color: "#b0c2d1", fontVariantNumeric: "tabular-nums" }}>
+            {t("HEX_SOURCE_TIME", "Source")} {sample.frame_ms.toFixed(1)} ms
+            {sample.low_fps !== undefined && ` · 1% Low ${sample.low_fps.toFixed(1)} FPS`}
+          </span>
+        )}
+        {(sample?.refresh_hz || sample?.flow_percent || sample?.timed) && (
+          <span style={{ width: "100%", color: "#b0c2d1" }}>
+            {[sample.refresh_hz && `${sample.refresh_hz} Hz`,
+              sample.flow_percent && `${t("CONFIG_FLOW_SCALE", "Flow scale")} ${sample.flow_percent}%`,
+              sample.relative ? "VK_EXT_present_timing" : sample.timed && "VK_GOOGLE_display_timing"
+            ].filter(Boolean).join(" · ")}
+          </span>
+        )}
       </div>
     </PanelSectionRow>
   );

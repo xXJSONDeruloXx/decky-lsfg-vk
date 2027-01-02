@@ -34,6 +34,29 @@ def read_hexagon_status(home, appid):
             frames, extra, ms = sample["inputs"], sample["generated"], sample["elapsed_ms"]
             if not 2 <= sample["rate"] <= sample["target"] <= 4:
                 return idle
+            target_fps = sample.get("target_fps", 0)
+            if type(target_fps) is not int or target_fps not in (0, 60, 90, 120):
+                return idle
+            if target_fps:
+                result["target_fps"] = target_fps
+                hz = sample.get("refresh_hz", 0)
+                if type(hz) is int and 24 <= hz <= 1000:
+                    result["refresh_hz"] = hz
+                result["timed"] = sample.get("timed") in (1, 2)
+                if sample.get("timed") == 2:
+                    result["relative"] = True
+                flow = sample.get("flow_percent")
+                if type(flow) is int and 1 <= flow <= 100:
+                    result["flow_percent"] = flow
+            for key, field, divisor in (("mean_us", "frame_ms", 1000),
+                                        ("worst_us", "worst_ms", 1000),
+                                        ("low_x10", "low_fps", 10)):
+                value = sample.get(key)
+                if type(value) is int and 0 < value <= 1_000_000:
+                    result[field] = round(value / divisor, 1)
+            tier = sample.get("tier")
+            if type(tier) is int and tier in (1, 2):
+                result["tier"] = tier
             if not (0 <= extra <= frames * 3 and 0 <= frames <= 100000 and 0 <= ms <= 2500):
                 return idle
             if state == "active" and not (extra and ms):

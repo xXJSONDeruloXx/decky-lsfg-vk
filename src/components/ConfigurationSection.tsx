@@ -36,14 +36,31 @@ export function ConfigurationSection({ config, onConfigChange, layerV21 = true, 
     {layerV21 && npu && (
       <PanelSectionRow>
         <DropdownItem
-          label={t("CONFIG_HEXAGON_MODE", "NPU mode")}
-          description={t("CONFIG_HEXAGON_MODE_DESC", "Tier 1 uses the NPU for motion and the GPU for synthesis. Restart the game after switching.")}
+          label={t("CONFIG_HEXAGON_MODE", "NPU model")}
+          description={t("CONFIG_HEXAGON_MODE_DESC", "LSFG 3.1 automatically selects Tier 1 or Tier 2. LSFG 4 uses Tier 1. Restart after changing the model or backend.")}
           rgOptions={[
-            { data: "tier2", label: "Tier 2 · NPU" },
-            { data: "hybrid31", label: "Tier 1 · LSFG 3.1" },
-            { data: "hybrid4", label: "Tier 1 · LSFG 4" },
+            { data: "auto31", label: "LSFG 3.1" },
+            { data: "hybrid4", label: "LSFG 4" },
           ]}
-          selectedOption={config.hexagon_mode || "tier2"}
+          selectedOption={config.hexagon_mode === "hybrid4" ? "hybrid4" : "auto31"}
+          onChange={(option) => {
+            if ((option.data === "hybrid4") !== (config.hexagon_mode === "hybrid4"))
+              void onConfigChange("hexagon_mode", option.data);
+          }}
+        />
+      </PanelSectionRow>
+    )}
+    {layerV21 && npu && config.hexagon_mode !== "hybrid4" && (
+      <PanelSectionRow>
+        <DropdownItem
+          label={t("HEX_BACKEND", "Advanced · 3.1 backend")}
+          description={t("HEX_BACKEND_DESC", "Auto prefers Tier 2 when it can finish in time. Tier 1 uses the GPU for synthesis and requires lsfg-vk.dll.")}
+          rgOptions={[
+            { data: "auto31", label: t("HEX_BACKEND_AUTO", "Auto") },
+            { data: "hybrid31", label: "Tier 1 · NPU + GPU" },
+            { data: "tier2", label: "Tier 2 · NPU" },
+          ]}
+          selectedOption={config.hexagon_mode || "auto31"}
           onChange={(option) => onConfigChange("hexagon_mode", option.data)}
         />
       </PanelSectionRow>

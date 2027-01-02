@@ -55,8 +55,17 @@ export interface HexagonStatus {
   model?: "3.1" | "4";
   rate?: number;
   target?: number;
+  target_fps?: 60 | 90 | 120;
+  tier?: 1 | 2;
+  refresh_hz?: number;
+  timed?: boolean;
+  relative?: boolean;
+  flow_percent?: number;
   source?: number;
   submitted?: number;
+  frame_ms?: number;
+  worst_ms?: number;
+  low_fps?: number;
   generated?: number;
 }
 

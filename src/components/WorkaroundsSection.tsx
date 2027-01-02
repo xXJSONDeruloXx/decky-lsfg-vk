@@ -205,7 +205,7 @@ export function WorkaroundsSection({ appId, nonSteam, onRepair, onNpuChange }: W
               <ToggleField
                 label={t("CONFIG_HEXAGON", "NPU-assisted frame generation")}
                 description={capabilities?.hexagon_bundled
-                  ? t("CONFIG_HEXAGON_DESC", "For Qualcomm Hexagon v73 and compatible Snapdragon chips (e.g. 8 Gen 2, 8 Gen 3, 8 Elite). Requires FastRPC. Supports SDR up to 1080p and 4×. Choose automatic or fixed multipliers. Disable other frame generation features. Restart the game after toggling.")
+                  ? t("CONFIG_HEXAGON_DESC", "For Qualcomm Hexagon v73 and compatible Snapdragon chips (e.g. 8 Gen 2, 8 Gen 3, 8 Elite). Requires FastRPC. Supports SDR up to 1080p and 4×. Choose a multiplier or adaptive 60/90/120 FPS. Disable other frame generation features. Restart the game after toggling.")
                   : t("CONFIG_HEXAGON_MISSING", "This build is missing the Hexagon runtime.")}
                 checked={Boolean(state?.useHexagon)}
                 disabled={controlsDisabled || (!state?.useHexagon && !capabilities?.hexagon_bundled)}

@@ -203,6 +203,20 @@ class WrapperService(BaseService):
             folder = SteamService()._lossless_scaling_path()
             dll = self._shell(str(folder / "Lossless.dll") if folder else "")
             lines.extend([
+                '    if [ -z "${DECKY_FG_REFRESH_HZ:-}" ] && [ -n "${DISPLAY:-}" ]; then',
+                '      if [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ] && [ -n "$appid" ]; then',
+                '        for root in "$HOME/.local/share/Steam" "$HOME/.steam/steam"; do',
+                '          if [ -r "$root/logs/systemdisplaymanager.txt" ]; then',
+                '            export DECKY_FG_MODE_LOG="$root/logs/systemdisplaymanager.txt"',
+                '            break',
+                '          fi',
+                '        done',
+                '      fi',
+                """      hz=$(LC_ALL=C timeout 1 xrandr --current 2>/dev/null | awk '/[*]/ {for(i=2;i<=NF;i++) if ($i ~ /^[0-9.]+[*]/) {print int($i+0.5); exit}}' 2>/dev/null) || hz= """,
+                '      case "$hz" in',
+                '        [2-9][0-9]|[1-9][0-9][0-9]|1000) export DECKY_FG_REFRESH_HZ="$hz" ;;',
+                '      esac',
+                '    fi',
                 f'    if [ -r {launch} ]; then',
                 f'      exec /bin/sh {launch} {dll} "$@"',
                 '    fi',

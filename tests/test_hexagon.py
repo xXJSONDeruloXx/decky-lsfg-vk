@@ -39,6 +39,36 @@ class HexagonTests(unittest.TestCase):
         self.assertNotIn("hexagon", wrapper.split("  2)")[0])
         self.assertLess(wrapper.index("export DXVK_CONFIG"), wrapper.index("exec /bin/sh"))
 
+    @patch("lsfg_vk.wrapper_service.host_is_aarch64", return_value=True)
+    @patch("lsfg_vk.wrapper_service.SteamService._lossless_scaling_path", return_value=None)
+    def test_display_hint(self, *_):
+        service = WrapperService()
+        shell = "C:/Program Files/Git/bin/sh.exe" if os.name == "nt" else "/bin/sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp) / "xrandr"
+            tool.write_bytes(b"#!/bin/sh\necho '  1920x1080   60.00  89.98*+ 120.00'\n")
+            tool.chmod(0o755)
+            self.assertNotIn("xrandr", "\n".join(service._state_lines(service.default_state())))
+            service.HEXAGON_DIR = Path(tmp) / "missing"
+            lines = service._state_lines(dict(service.default_state(), useHexagon=True))
+            script = 'export PATH="$PWD:/usr/bin:/bin" DISPLAY=:1\n' + "\n".join(lines)
+            for hint, expected in [("", "90"), ("120", "120")]:
+                result = subprocess.run([shell, "-ec", script + '\necho "$DECKY_FG_REFRESH_HZ"'],
+                                        cwd=tmp, env=dict(os.environ, DECKY_FG_REFRESH_HZ=hint),
+                                        capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout.strip(), expected)
+            log = Path(tmp) / ".local/share/Steam/logs/systemdisplaymanager.txt"
+            log.parent.mkdir(parents=True)
+            log.touch()
+            for hint, expected in [("", "live"), ("120", "fixed")]:
+                script = 'export HOME="$PWD" GAMESCOPE_WAYLAND_DISPLAY=gamescope-0 appid=123\n' + \
+                    'unset DECKY_FG_MODE_LOG\n' + 'export DISPLAY=:1 PATH="$PWD:/usr/bin:/bin"\n' + "\n".join(lines)
+                script += '\nif [ -r "$DECKY_FG_MODE_LOG" ]; then echo live; else echo fixed; fi'
+                result = subprocess.run([shell, "-ec", script], cwd=tmp,
+                                        env=dict(os.environ, DECKY_FG_REFRESH_HZ=hint),
+                                        capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout.strip(), expected)
+
     def test_steam_launch(self):
         shell = "C:/Program Files/Git/bin/sh.exe" if os.name == "nt" else "/bin/sh"
         with tempfile.TemporaryDirectory() as tmp:
@@ -46,7 +76,7 @@ class HexagonTests(unittest.TestCase):
             for name in ("Lossless.dll", "libdecky_hexagon.so", "libthorflow_skel.so", "layer.json"):
                 (folder / name).touch()
             shutil.copyfile(ROOT / "native/hexagon/launch", folder / "launch")
-            probe = 'if [ "$1" = --launch ]; then shift; exec "$@"; fi; exit "$PROBE_RESULT"'
+            probe = 'if [ "$1" = --standby ]; then export DECKY_FG_HYBRID_SOCKET=standby; shift; exec "$@"; fi; if [ "$1" = --launch ]; then shift; exec "$@"; fi; exit "$PROBE_RESULT"'
             for name, cmd in (("uname", "echo aarch64"), ("grep", "exit 1"), ("probe", probe)):
                 script = folder / name
                 script.write_bytes(("#!/bin/sh\n" + cmd + "\n").encode())
@@ -57,14 +87,16 @@ class HexagonTests(unittest.TestCase):
                 shutil.copy(folder / name, hybrid / name)
             (folder / "lsfg-vk.dll").touch()
             (folder / "profile").write_text(
+                '[[profile]]\nactive_in = ["45"]\n# decky: hexagon_mode = "tier2"\r\n'
                 '[[profile]]\nactive_in = ["123"]\n# decky: hexagon_mode = "hybrid4"\n'
                 '[[profile]]\nactive_in = ["12"]\n# decky: hexagon_mode = "hybrid31"\n'
             )
-            for app, model, result in [("123", "4", "0"), ("12", "3.1", "0"), ("1", "", "0"), ("123", "", "1")]:
+            for app, model, result in [("123", "4", "0"), ("12", "3.1", "0"), ("1", "standby", "0"), ("45", "", "0"), ("123", "", "1")]:
                 command = """
                 export PATH="$PWD:/usr/bin:/bin" HOME="$PWD" LSFGVK_CONFIG="$PWD/profile"
                 unset DECKY_FG_DLL DECKY_FG_MODEL DISABLE_LSFGVK
-                /bin/sh ./launch "$PWD/Lossless.dll" /bin/sh -c 'if [ "$DISABLE_LSFGVK" = 1 ]; then echo "$DECKY_FG_MODEL"; fi'
+                export DECKY_FG_HYBRID_SOCKET=stale
+                /bin/sh ./launch "$PWD/Lossless.dll" /bin/sh -c 'if [ "$DISABLE_LSFGVK" = 1 ]; then echo "$DECKY_FG_MODEL$DECKY_FG_HYBRID_SOCKET"; fi'
                 """
                 output = subprocess.run([shell, "-c", command], cwd=tmp, capture_output=True, text=True,
                                         env=dict(os.environ, SteamAppId=app, PROBE_RESULT=result), check=True)
@@ -117,6 +149,35 @@ class StatusTests(unittest.TestCase):
                        dict(generated=91), dict(elapsed_ms=0), dict(state="idle")):
             self.save(**change)
             self.assertEqual(self.read(), {"state": "idle"})
+
+    def test_adaptive_target_is_distinct_from_measured_fps(self):
+        self.save(target_fps=120, generated=88)
+        self.assertEqual(self.read()["target_fps"], 120)
+        self.assertEqual(self.read()["submitted"], 118)
+        self.save(target_fps=60, state="ready", inputs=75, generated=0)
+        self.assertEqual(self.read()["submitted"], 75)
+        self.assertEqual(self.read()["target_fps"], 60)
+        self.save(target_fps=90, refresh_hz=60, tier=1, timed=1)
+        self.assertEqual(self.read()["refresh_hz"], 60)
+        self.assertEqual(self.read()["tier"], 1)
+        self.assertTrue(self.read()["timed"])
+        self.save(target_fps=120, timed=2, flow_percent=65)
+        self.assertTrue(self.read()["relative"])
+        self.assertEqual(self.read()["flow_percent"], 65)
+        self.save(mean_us=33333, worst_us=53000, low_x10=187)
+        self.assertEqual(self.read()["frame_ms"], 33.3)
+        self.assertEqual(self.read()["worst_ms"], 53)
+        self.assertEqual(self.read()["low_fps"], 18.7)
+        self.save(mean_us=-1, worst_us=True, low_x10="0")
+        self.assertFalse({"frame_ms", "worst_ms", "low_fps"} & self.read().keys())
+        self.save(target_fps=100)
+        self.assertEqual(self.read(), {"state": "idle"})
+
+    def test_reject_non_hexagon_status_and_invalid_rate(self):
+        self.save(model="GPU")
+        self.assertEqual(self.read(), {"state": "idle"})
+        self.save(model="4", target_fps=120, rate=6, target=6, inputs=20, generated=100)
+        self.assertEqual(self.read(), {"state": "idle"})
 
     def test_inactive_states(self):
         self.assertEqual(self.read(), {"state": "idle"})
