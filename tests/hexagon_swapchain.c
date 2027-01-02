@@ -20,6 +20,9 @@ static int test_clock(int id, struct timespec *ts) {
 #define clock_gettime test_clock
 #include "../native/hexagon/layer.c"
 
+static unsigned test_mib;
+static int test_l4;
+void fg_resources(unsigned mib,int l4) { test_mib=mib; test_l4=l4; }
 static int lending;
 static uint64_t image_wait;
 void fg_lend_fifo(int enable) { lending=enable; }
@@ -32,7 +35,8 @@ int fg_open(unsigned w, unsigned h, unsigned fw, unsigned fh) {
     ++opens; ++sessions;
     return 1;
 }
-int fg_ready(void) { return sessions; }
+static int deny_open;
+int fg_ready(void) { return deny_open ? -1 : sessions; }
 static unsigned source, extra, displayed[2048], shown, fail, ordinal, late;
 static unsigned prev, ready;
 static const unsigned *borrowed;
@@ -462,12 +466,22 @@ int main(void) {
     assert(flow_percent("0.8\n") == 80 && flow_percent("0.749999999\n") == 75);
     assert(flow_percent("0.25") == 25 && flow_percent("1.0") == 100);
     assert(flow_percent("0.1") == 100 && flow_percent("bad") == 100);
-    VkExtent2D scaled = flow_extent((VkExtent2D){1280, 720}, 75);
+    VkExtent2D scaled = flow_extent((VkExtent2D){1280, 720}, 75, 0, 4, 4);
     assert(scaled.width == 960 && scaled.height == 540);
-    scaled = flow_extent((VkExtent2D){1280, 720}, 25);
+    scaled = flow_extent((VkExtent2D){1280, 720}, 25, 0, 4, 4);
     assert(scaled.width == 455 && scaled.height == 256);
-    scaled = flow_extent((VkExtent2D){1920, 1080}, 25);
+    scaled = flow_extent((VkExtent2D){1920, 1080}, 25, 0, 4, 4);
     assert(scaled.width == 480 && scaled.height == 270);
+    scaled=flow_extent((VkExtent2D){1920,1080},100,1,4,4);
+    assert(scaled.width==768 && scaled.height==432);
+    scaled=flow_extent((VkExtent2D){1920,1080},100,1,8,4);
+    assert(scaled.width==1280 && scaled.height==720);
+    scaled=flow_extent((VkExtent2D){1600,1000},100,1,4,4);
+    assert(scaled.width==768 && scaled.height==480);
+    scaled=flow_extent((VkExtent2D){1280,720},50,1,4,4);
+    assert(scaled.width==640 && scaled.height==360);
+    scaled=flow_extent((VkExtent2D){1920,1080},100,0,8,4);
+    assert(scaled.width==1920 && scaled.height==1080);
     char path[] = "/tmp/decky-profile-XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0);
@@ -555,6 +569,36 @@ int main(void) {
     assert(active() && !ctx.target_fps && ctx.fixed && ctx.rate==3 && opens==before+1);
     retry("test fixed reconnect", now_ns());
     assert(ctx.rate == 3 && !sessions);
+    setenv("DECKY_FG_VTCM","8",1);
+    setenv("DECKY_FG_HVX","6",1);
+    ctx.poll_at=ctx.retry_at=0;
+    assert(active() && test_mib==8 && !test_l4);
+    setenv("VELA_NPU","2",1);
+    ctx.poll_at=0;
+    assert(active() && test_mib==4 && ctx.shared_only);
+    unsetenv("VELA_NPU");
+    retry("test memory fallback",now_ns());
+    ctx.shared_only=0;
+#ifdef DECKY_HYBRID
+    setenv("DECKY_FG_MODEL","4",1);
+    setenv("DECKY_FG_DLL31",path,1);
+#endif
+    deny_open=1;
+    ctx.poll_at=ctx.retry_at=0;
+    assert(!active() && test_mib==8 && ctx.shared_only);
+#ifdef DECKY_HYBRID
+    assert(test_l4 && !ctx.fallback31);
+    ctx.poll_at=ctx.retry_at=0;
+    assert(!active() && test_mib==4 && test_l4 && ctx.fallback31);
+#endif
+    deny_open=0;
+    ctx.poll_at=ctx.retry_at=0;
+    assert(active() && !test_l4 && test_mib==4);
+    retry("end resource test",now_ns());
+    unsetenv("DECKY_FG_MODEL");
+    unsetenv("DECKY_FG_DLL31");
+    unsetenv("DECKY_FG_VTCM");
+    unsetenv("DECKY_FG_HVX");
     close(fd);
     unlink(path);
     ctx.poll_at = 0;

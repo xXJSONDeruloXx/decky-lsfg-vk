@@ -42,7 +42,7 @@ export function HexagonStatusPanel({ appId, enabled }: { appId: string; enabled:
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between",
         width: "100%", flexWrap: "wrap", columnGap: 6, fontSize: 13, lineHeight: "20px", whiteSpace: "nowrap" }}>
         <span style={{ color, overflow: "hidden", textOverflow: "ellipsis" }}>
-          ● {sample?.tier ? `Tier ${sample.tier}` : "NPU"} {t(key, fallback)}
+          ● {sample?.model && `LSFG ${sample.model} · `} {sample?.tier ? `Tier ${sample.tier}` : "NPU"} {t(key, fallback)}
           {sample?.target_fps ? (
             <span style={{ color: reduced ? "#ffd18b" : undefined }}> {reduced ? "↓" : ""}{t("HEX_TARGET", "Target")} {Math.min(sample.target_fps, sample.refresh_hz ?? sample.target_fps)}</span>
           ) : active && sample?.rate && (

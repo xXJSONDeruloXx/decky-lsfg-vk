@@ -4,9 +4,9 @@ For LSFG 3.1 adaptive targets, Tier 2 checks a 4× request against the median of
 
 LSFG 3.1 defaults to automatic scheduling. Under **Advanced · 3.1 backend** you can pin either Tier 1 or Tier 2 per game. Changing this setting or the model requires a game restart. Existing explicit Tier 1 profiles stay pinned. Profiles without a backend marker use Auto. LSFG 4 stays on Tier 1.
 
-Auto starts with the Tier 2 pipeline in [lsfg-hexagon v0.2.2](https://github.com/daniel-h-0/lsfg-hexagon/tree/v0.2.2). The game sends DMA-BUFs to a helper running as the Steam user outside the Steam runtime. The helper needs FastRPC access, Hexagon v73-compatible HVX, 8 MiB of total VTCM and 4 MiB free. The DSP releases its 4 MiB allocation after each call. No firmware or system service changes are required by the plugin.
+Auto starts with Tier 2. Both tiers build from [lsfg-hexagon 0191905](https://github.com/daniel-h-0/lsfg-hexagon/tree/0191905bcd98a758ea073d731960850eda4ab1d1) with separate Linux integration patches. The game sends DMA-BUFs to a helper running as the Steam user outside the Steam runtime. The helper needs FastRPC access, Hexagon v73-compatible HVX, 8 MiB of total VTCM and 4 MiB free. The probe reads free VTCM and the HVX worker count (up to six). Both tiers can use an 8 MiB resident layout when available. Shared mode uses 4 MiB and releases it after each call. No firmware or system service changes are required by the plugin.
 
-Tier 1 uses Hexagon for motion and Adreno Vulkan for synthesis. Its isolated helper uses shared memory and a separate Vulkan device. The build pins lsfg-hexagon at 0191905bcd98a758ea073d731960850eda4ab1d1. The hybrid patch supports the Vulkan shader resources in lsfg-vk.dll. LSFG 3.1 also requires Lossless.dll. Keep the DLLs together. Switching modes requires a game restart. On drivers with cached, coherent DMA-BUF export, the helper reads the game layer's original frame slot and writes its output slots directly. A sealed memfd is the fallback. The helper submits the new original to Adreno while waiting for motion. It keeps the previous original in Vulkan image memory and reuses the pair at 3× and 4×. At 3× and 4× the worker copies the previous output during the next GPU dispatch. LSFG 3.1 also starts the next motion timestamp while that GPU dispatch is running. LSFG 4 reuses one motion estimate for all timestamps. GPU readback, device transfers and synthesis still take time. Compare the paired windows in runtime.log under the same game load.
+Tier 1 uses Hexagon for motion and Adreno Vulkan for synthesis. Its isolated helper uses shared memory and a separate Vulkan device. The hybrid patch supports the Vulkan shader resources in lsfg-vk.dll. LSFG 3.1 also requires Lossless.dll. Keep the DLLs together. Switching modes requires a game restart. On drivers with cached, coherent DMA-BUF export, the helper reads the game layer's original frame slot and writes its output slots directly. A sealed memfd is the fallback. On the CPU preprocessing path the helper submits the new original to Adreno while waiting for motion. It keeps the previous original in Vulkan image memory and reuses the pair at 3× and 4×. At 3× and 4× the worker copies the previous output during the next GPU dispatch. LSFG 3.1 also starts the next motion timestamp while that GPU dispatch is running. LSFG 4 reuses one motion estimate for all timestamps. GPU readback, device transfers and synthesis still take time. Compare the paired windows in runtime.log under the same game load.
 
 Tier 2 at 2× can spend up to 5 ms waiting for the worker and the first FIFO image combined. A source interval of 13–35 ms, no recent image shortage and a mean worker time within 3 ms of the frame budget allow it to borrow from the 2 ms image wait. The runtime log counts submitted frames that used this extended wait. This does not measure the number that would have been lost under a different schedule.
 
@@ -28,7 +28,7 @@ pnpm run build
 python3.12 native/hexagon/package.py /path/to/dedicated-cache
 ```
 
-Install `out/Decky.LSFG-VK.Hexagon.zip` through Decky Developer mode. The native code is GPL-3.0-or-later. The archive includes the pinned engine sources, licenses and build scripts. Supply your own `Lossless.dll` in the Lossless Scaling Steam directory or set `DECKY_FG_DLL` to its absolute path. The plugin does not ship model weights.
+Install `out/Decky.LSFG-VK.Hexagon.zip` through Decky Developer mode. The native code is GPL-3.0-or-later. The archive includes the pinned engine sources, licenses and build scripts. Supply your own `Lossless.dll` in the Lossless Scaling Steam directory or set `DECKY_FG_DLL` to its absolute path. The plugin does not ship Lossless Scaling model weights. See [credits and licenses](CREDITS.md) for the upstream sources and third-party notices.
 
 ## Adaptive 60, 90 and 120 FPS
 
@@ -50,6 +50,20 @@ The Tier 1 helper waits on a reusable fence for each synthesis and readback. The
 
 Idle helper processes use pidfd where available to wake on client activity or process exit. Swapchain release time is logged on normal teardown.
 
+## Tier 1 image pyramid
+
+At full flow resolution LSFG 3.1 uses CPU NEON. For scaled flow the helper reads SPIR-V resource 304 from the user's Lossless.dll. LSFG 4 uses a linear Vulkan blit for the first level, then runs resource 101 from lsfg-vk.dll in groups of three levels. This supports the Vulkan DLL layout without requiring a DXBC translator. The helper never executes DLL code or writes shader modules to disk.
+
+The optional pipeline checks the resource version, image capabilities and DSP layout. Unsupported resources or initialization failures keep the CPU pyramid. The generator and model DLL requirements still apply. Set `DECKY_FG_CPU_PYRAMID=1` before launching to compare. Look for `GPU pyramid` or `CPU NEON` in runtime.log. A shared 4 MiB Tier 1 session retries a failed VTCM acquisition once for up to 2 ms after the initial 5 ms wait, before any work on the frame.
+
+To test both history slots and fallback on an ARM64 Adreno device, compile the following with the same Tier 1 host revision and Vulkan headers as the package. Run the binary there with `DECKY_FG_DLL` pointing to Lossless.dll and `DECKY_FG_VK_DLL` to lsfg-vk.dll. The test uses a mock DSP endpoint. It compares 90 frames per LSFG 4 flow size against NEON, checks that no DXBC resource 401 is requested, and covers missing resources, unexpected shader fingerprints and forced CPU preprocessing for both versions.
+
+```sh
+zig cc -target aarch64-linux-gnu.2.31 -O2 -std=gnu11 -ffunction-sections -Wl,--gc-sections \
+  -I "$VULKAN_HEADERS/include" -I "$HOST" tests/hexagon_pyramid.c \
+  "$HOST/lsfg_npu_params_model.c" "$HOST/lsfg_npu_params_spv.c" -ldl -lm -o check-pyramid
+```
+
 ## Flow scale and timing
 
 Adaptive flow starts a fresh measurement window after a gap over 100 ms and waits at least five seconds before changing scale. The NPU counts submitted frames when judging throughput. Worker timeouts still count. If a quality increase fails within 20 seconds, the next attempt waits a minute.
@@ -64,6 +78,12 @@ The Tier 1 helper requests robust image access and disables compression on its o
 
 NPU upscaling and frame generation can compete for compute time. With Vela NPU upscaling active, we observed repeated Tier 2 timeouts in Stellar Blade. Auto settled on Tier 1. To investigate similar drops, compare the same scene with upscaling disabled and check the delivery and DSP busy counters in the runtime log.
 
+## DSP resource sharing
+
+The layer selects shared mode when Vela upscaling is requested or an active client is detected. To reserve space for another upscaler, set `DECKY_FG_SHARED=1` before launch. An upscaler detected during play triggers a session restart. Shared mode stays in effect until OFF or a new swapchain. A failed dedicated startup retries in shared mode. LSFG 4 can request the matrix unit only in dedicated mode and only if the upstream DSP checks pass. Other devices use HVX. Set `DECKY_FG_NO_HMX=1` to disable the request.
+
+If LSFG 4 fails preflight or cannot initialize after the shared memory retries, Tier 1 can try LSFG 3.1 when both DLLs are available. The panel shows the running model. The saved profile stays unchanged.
+
 ## Runtime behavior
 
 Enable the per-game switch and restart the game. Try 720p SDR at 2x first. The layer presents the first image immediately and then buffers one original frame to keep intermediate frames in order. This adds about one source frame of latency. Late results are discarded. The multiplier can be changed while playing. Turn the switch off and restart to return to the GPU backend.
@@ -72,7 +92,7 @@ Auto-adjust multiplier is on by default. Every second, the layer checks how many
 
 The compact NPU indicator shows source and submitted FPS for the selected game. It turns green only when a recent sample includes interpolated frames. A down arrow means the active multiplier is below the requested value. Submitted FPS can differ from the display refresh rate. The layer updates a per-game snapshot in `~/.cache/decky-hexagon/` about once per second. The panel ignores samples older than three seconds.
 
-Flow Scale changes the motion estimation resolution while retaining full-size input and generated frames. At 75%, 1280×720 uses a 960×540 flow input. LSFG 3.1 requires at least 256 pixels on the shorter side. LSFG 4 fits flow within 768×432 (40% at 1080p) for the shared VTCM budget. Lower scales can introduce ghosting, and resampling costs time. Try 100% to compare with the original NPU behavior. Once the slider settles, a size change restarts only the NPU session. Original frames pass through while it prepares new parameters. Enabling NPU hides the GPU Model and Performance Mode controls and preserves both settings for GPU use.
+Flow Scale changes the motion estimation resolution while retaining full-size input and generated frames. At 75%, 1280×720 uses a 960×540 flow input. LSFG 3.1 requires at least 256 pixels on the shorter side. Both models use the upstream capacity planner for the requested shape, VTCM budget and worker count. For example, on a six-worker device at 1080p, LSFG 4 can fit 1280×720 with 8 MiB or 768×432 with 4 MiB. The panel shows the applied width ratio rounded to the nearest percent. Lower scales can introduce ghosting, and resampling costs time. Try 100% to compare with the original NPU behavior. Once the slider settles, a size change restarts only the NPU session. Original frames pass through while it prepares new parameters. Enabling NPU hides the GPU Model and Performance Mode controls and preserves both settings for GPU use.
 
 The worker reads directly from a fenced, coherent Vulkan staging slot. Three original slots replace two slots and a private CPU copy. The presenter avoids both the previous original and the worker's input, even across repeated timeouts. A separate command buffer and fence allow submission of the original without a CPU wait for the last intermediate upload. Both fences retire before staging reuse. Tier 2 still converts the input and output pixels for the DSP. Adaptive rate reduction requires at least 24 requests across three windows. The runtime log reports mean readback time including synchronization and mean worker time including pixel transfers and DSP work. These stages can overlap.
 
@@ -80,7 +100,7 @@ A failed preflight check keeps the GPU path. If the DSP fails during play, the l
 
 ## 攻氪 Fit 8 Elite / ArmadaOS 实验包
 
-适用于原生 AArch64 Vulkan 和可访问 FastRPC 的 Steam 游戏进程。此实现参考 [DroidDeck 的 NpuHost](https://gitlab.com/droiddeck/DroidDeck/-/blob/76540591b31fb38a0e4e72c427e03aef95abef17/app/src/main/cpp/framegen/lsfg/lsfg_npu_host.cpp)，使用 [lsfg-hexagon v0.2.2](https://github.com/daniel-h-0/lsfg-hexagon/releases/tag/v0.2.2) 的 Tier 2。Linux Vulkan 层、探测工具和集成源码在本目录，原生部分采用 GPL-3.0-or-later。安装包的 source/lsfg-hexagon 包含引擎和 DSP 对应源码、构建脚本、许可及第三方声明。package.py 对 host 源码的修改在编译时应用。未包含 Lossless Scaling 的 DLL 或权重。
+适用于原生 AArch64 Vulkan 和可访问 FastRPC 的 Steam 游戏进程。此实现参考 [DroidDeck 的 NpuHost](https://gitlab.com/droiddeck/DroidDeck/-/blob/76540591b31fb38a0e4e72c427e03aef95abef17/app/src/main/cpp/framegen/lsfg/lsfg_npu_host.cpp)，Tier 1 和 Tier 2 均基于 [lsfg-hexagon 0191905](https://github.com/daniel-h-0/lsfg-hexagon/tree/0191905bcd98a758ea073d731960850eda4ab1d1) 构建，分别应用 Linux 适配补丁。Linux Vulkan 层、探测工具和集成源码在本目录，原生部分采用 GPL-3.0-or-later。安装包的 source/lsfg-hexagon 包含引擎和 DSP 对应源码、构建脚本、许可及第三方声明。package.py 对 host 源码的修改在编译时应用。未包含 Lossless Scaling 的 DLL 或权重。上游代码、设计参考和第三方许可详见[来源与致谢](CREDITS.md)。
 
 ## 使用
 
@@ -118,15 +138,19 @@ A failed preflight check keeps the GPU path. If the DSP fails during play, the l
 
 游戏中可调节「光流缩放」。以 1280×720 为例，75% 使用 960×540 估算运动，原帧和补帧均保持 1280×720。引擎要求光流短边至少 256 像素，低于下限时会等比例调高。100% 对应旧版 NPU 的行为。插件沿用游戏配置中的比例，默认 80%。
 
-停止拖动后，光流尺寸变化会触发 NPU 会话重建，期间只显示原帧。首次使用新尺寸需要准备参数。可在 `~/.cache/decky-hexagon/runtime.log` 查看 `image` 和 `flow` 的实际尺寸。调低比例会减少运动估算的计算量，也可能增加重影。缩放本身有开销，建议在同一场景比较帧率和 `DSP busy` 次数。Tier 1 优先通过 DMA-BUF 共享原帧和输出缓冲区。日志中 shared DMA-BUF 表示共享成功，memfd copy 表示使用兼容复制路径。LSFG 4 光流上限为 768×432，1080p 下高于 40% 时按 40% 计算。原 GPU 模型和性能模式设置保留。
+停止拖动后，光流尺寸变化会触发 NPU 会话重建，期间只显示原帧。首次使用新尺寸需要准备参数。可在 `~/.cache/decky-hexagon/runtime.log` 查看 `image` 和 `flow` 的实际尺寸。调低比例会减少运动估算的计算量，也可能增加重影。缩放本身有开销，建议在同一场景比较帧率和 `DSP busy` 次数。Tier 1 优先通过 DMA-BUF 共享原帧和输出缓冲区。日志中 shared DMA-BUF 表示共享成功，memfd copy 表示使用兼容复制路径。两种模型均按可用 VTCM、HVX 线程数和画面宽高比计算光流上限，状态栏显示实际生效的宽度比例（四舍五入）。原 GPU 模型和性能模式设置保留。
 
 后台线程直接读取已完成同步的 Vulkan 缓冲区，省去每张原帧的一次 CPU 整帧复制。三个原帧槽位中，上一张原帧和后台线程仍在读取的画面均受保护。超时后跳过尚未开始的补帧复制，跨帧时只更新运动历史。与 DMA-BUF 之间仍需传输像素。日志中 `avg readback` 为含同步等待的平均读回耗时，`avg worker` 包含输入输出复制和 DSP 处理，两者可能重叠。
+
+## Tier 1 图像预处理
+
+LSFG 3.1 在光流尺寸和原图相同时使用 CPU NEON，缩放时优先从用户的 Lossless.dll 读取资源 304。LSFG 4 用 Vulkan 线性缩放生成首层，再用 lsfg-vk.dll 的资源 101 逐组下采样。无需正式版的 DXBC 资源 401 或额外的转换器。金字塔资源版本不匹配或 GPU 预处理初始化失败时自动使用 CPU，模型和最终合成所需的 DLL 仍须可用。可设置 `DECKY_FG_CPU_PYRAMID=1` 强制使用 CPU，并在 runtime.log 查看实际路径。Tier 1 共享模式申请 VTCM 失败后最多再等 2 毫秒重试一次。
 
 ## 共享限制
 
 Steam Runtime 4 中，启动器以当前用户身份启动宿主机辅助进程，由它连接 FastRPC 并运行 DSP 会话。游戏在 /dev/dma_heap/system 分配共享画面缓冲区，通过私有 Unix 套接字把文件描述符传给辅助进程。游戏退出且连接关闭后辅助进程自动结束。启动探测通过只代表运行库可用，要确认实际插帧请查看运行日志。
 
-Vela 仅负责超分，LSFG 仅负责插帧。启动前要求至少 8 MiB 总 VTCM 和 4 MiB 空闲。build_dsp.py 用 Zig 0.13.0 重新编译固定版本的 DSP 源码，让 LSFG 用 4 个 HVX 工作线程，按帧申请 4 MiB VTCM，每次调用结束后释放，历史数据保存在系统内存。不要替换成原版 DSP 文件，原版会持续占用 VTCM，实测可能造成 Vela 超时。
+Vela 仅负责超分，LSFG 仅负责插帧。启动前要求至少 8 MiB 总 VTCM 和 4 MiB 空闲。自动探测 HVX 工作线程数，最多 6 个。空闲时可使用 8 MiB 常驻模式。检测到 Vela 超分时切换到 4 MiB 共享模式，每次调用后释放 VTCM。LSFG 4 仅在独占模式且上游确认架构兼容时尝试 HMX。初始化失败时，如两个 DLL 都可用，可自动回退到 LSFG 3.1 Tier 1。不要替换成原版 DSP 文件，原版会持续占用 VTCM，实测可能造成 Vela 超时。
 
 已在攻氪 Fit 8 Elite 的隔离 XWayland 环境用 vkcube 测试 CuNNy 360p → 720p 和 540p → 1080p。已在 ArmadaOS 上通过 Steam Runtime 4 测试《星刃》。Vela FSR（VELA_NPU=1）和通用超分（VELA_NPUSR=1）都允许搭配 LSFG。Vela 补帧开启或其他进程已占用 NPU 时不会主动开启 LSFG NPU。运行中发现额外 Vela 客户端时可能仅透传游戏帧。要恢复原有 GPU 路径，关闭开关并重启游戏。
 

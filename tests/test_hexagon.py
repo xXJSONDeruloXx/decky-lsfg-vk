@@ -101,6 +101,18 @@ class HexagonTests(unittest.TestCase):
                 output = subprocess.run([shell, "-c", command], cwd=tmp, capture_output=True, text=True,
                                         env=dict(os.environ, SteamAppId=app, PROBE_RESULT=result), check=True)
                 self.assertEqual(output.stdout.strip(), model, output.stderr)
+            # A failed 4 probe may use 3.1 with the original motion DLL.
+            check = hybrid / "probe"
+            check.write_text('#!/bin/sh\n[ "$DECKY_FG_MODEL" != 4 ] || exit 3\n'
+                             'if [ "$1" = --launch ]; then shift; exec "$@"; fi\n'
+                             'echo "decky_resources 8 6"\n', newline="\n")
+            check.chmod(0o755)
+            cmd = command.replace('$DECKY_FG_MODEL$DECKY_FG_HYBRID_SOCKET',
+                                  '$DECKY_FG_MODEL:$DECKY_FG_VTCM:$DECKY_FG_HVX')
+            output = subprocess.run([shell, "-c", cmd], cwd=tmp, capture_output=True, text=True,
+                                    env=dict(os.environ, SteamAppId="123"), check=True)
+            self.assertEqual(output.stdout.strip(), "3.1:8:6")
+            shutil.copy(folder / "probe", check)
             for result, fg, sr, fsr, expected in [
                 ("0", "0", "0", "0", "1|Vela:VK_LAYER_DECKY_hexagon|0|keep this"),
                 ("1", "0", "0", "0", "|Vela|0|keep this"),
@@ -172,6 +184,13 @@ class StatusTests(unittest.TestCase):
         self.assertFalse({"frame_ms", "worst_ms", "low_fps"} & self.read().keys())
         self.save(target_fps=100)
         self.assertEqual(self.read(), {"state": "idle"})
+
+    def test_fixed_multiplier_reports_applied_flow(self):
+        self.save(model="4", tier=1, flow_percent=67)
+        self.assertEqual(self.read()["flow_percent"], 67)
+        for invalid in (0, 101, True, "67"):
+            self.save(flow_percent=invalid)
+            self.assertNotIn("flow_percent", self.read())
 
     def test_reject_non_hexagon_status_and_invalid_rate(self):
         self.save(model="GPU")

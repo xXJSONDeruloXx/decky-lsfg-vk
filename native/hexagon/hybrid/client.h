@@ -39,7 +39,7 @@ int fg_open(unsigned w, unsigned h, unsigned fw, unsigned fh) {
         if (p == MAP_FAILED) goto fail;
         shared = p;
     } else shared=base;
-    unsigned dims[] = {w,h,fw,fh,direct};
+    unsigned dims[] = {w,h,fw,fh,direct,fg_budget_mib(),session_l4};
     struct iovec io = {dims,sizeof dims};
     char control[CMSG_SPACE(sizeof fd)] = {0};
     struct msghdr msg = {.msg_iov=&io,.msg_iovlen=1,.msg_control=control,.msg_controllen=sizeof control};

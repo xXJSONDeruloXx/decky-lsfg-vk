@@ -36,7 +36,7 @@ index 5e3c04b..7fe2187 100644
      return false;
    };
 -  if (matrix ? !unit_fits() : !largest(true, 8) && !largest(false, 4)) return false;
-+  if (matrix ? !unit_fits() : !largest(false, 4)) return false;
++  if (matrix ? !unit_fits() : (vtcm_most < (8u << 20) || !largest(true, 8)) && !largest(false, 4)) return false;
    for (spread = n; spread; spread--) { build(nullptr, nullptr); if (vneed <= vtcm_most) break; }   // the lines between the planes, if there is room
    if (!spread) build(nullptr, nullptr);
    return ok && feat[0][0].rs <= 32767 && connect() && dry_run();
@@ -44,45 +44,55 @@ diff --git a/dsp/tf_lsfg4.cpp b/dsp/tf_lsfg4.cpp
 index 44a2000..980c3a6 100644
 --- a/dsp/tf_lsfg4.cpp
 +++ b/dsp/tf_lsfg4.cpp
-@@ -78,6 +78,7 @@ extern "C" int tf_lsfg4_open(tf_lsfg4** out, const int* cfg, int flags, const ui
+@@ -25,3 +25,4 @@
+   uint8_t* ddr;
++  bool shared;
+   int w, h, asked, threads;          // vector workers: asked for, and those of the graph in place
+   int matrix, left;                  // TFL_UNIT_*, and how often a frame went on without the unit
+@@ -78,6 +79,7 @@ extern "C" int tf_lsfg4_open(tf_lsfg4** out, const int* cfg, int flags, const ui
    // the matrix unit is asked for only when its graph has room beside all the vector workers asked for
    auto plan_unit = [&](size_t vtcm) { return f->pipe.plan(f->w, f->h, f->asked, &f->blob, vtcm, true); };
    const uint32_t cap = (uint32_t)cfg[TFE_CFG_VTCM_BYTES];
-+  if (cap != (4u << 20) || !(flags & TFE_FLAG_VECTOR_ONLY)) { tf_lsfg4_close(f); return TF_ERR_ARGS; }
++  if (cap != (8u << 20) && (cap != (4u << 20) || !(flags & TFE_FLAG_VECTOR_ONLY))) { tf_lsfg4_close(f); return TF_ERR_ARGS; }
    f->matrix = flags & TFE_FLAG_VECTOR_ONLY ? TFL_UNIT_UNWANTED : !tf_unit_known() ? TFL_UNIT_UNKNOWN : !plan_unit(cap ? cap : 8u << 20) ? TFL_UNIT_NO_ROOM : TFL_UNIT_USED;
    f->vtcm.unit = f->matrix == TFL_UNIT_USED;
    const int rc = tf_frame_vtcm_acquire(&f->vtcm, cap);
-@@ -90,13 +91,14 @@ extern "C" int tf_lsfg4_open(tf_lsfg4** out, const int* cfg, int flags, const ui
+@@ -90,13 +92,15 @@ extern "C" int tf_lsfg4_open(tf_lsfg4** out, const int* cfg, int flags, const ui
      if (plan_unit(f->vtcm.size)) f->threads = f->asked; else { f->matrix = TFL_UNIT_NO_ROOM; plan_vectors(f); }
      if (f->pipe.ddr_bytes() > ddr) ddr = f->pipe.ddr_bytes();
    }
 -  f->ddr = (uint8_t*)tf_alloc(ddr);
-+  f->ddr = (uint8_t*)tf_alloc(ddr + f->pipe.history_bytes());
++  f->shared = f->vtcm.size == (4u << 20);
++  f->ddr = (uint8_t*)tf_alloc(ddr + (f->shared ? f->pipe.history_bytes() : 0));
    if (!f->ddr) { tf_lsfg4_close(f); return TF_ERR_NOMEM; }
    f->pipe.place((uint8_t*)f->vtcm.ptr, f->ddr);
    f->pipe.ticks = clock_now;
    f->pipe.patience = L4_PATIENCE;
    info[5] = f->matrix; info[8] = f->vtcm.size; info[9] = (int64_t)f->pipe.vtcm_bytes(); info[10] = (int64_t)f->pipe.ddr_bytes();
    info[11] = f->pipe.level_count() | f->threads << 8;
-+  if (tf_vtcm_release(&f->vtcm)) { tf_lsfg4_close(f); return TF_ERR_VTCM; }
++  if (f->shared && tf_vtcm_release(&f->vtcm)) { tf_lsfg4_close(f); return TF_ERR_VTCM; }
    *out = f;
    return 0;
  }
-@@ -122,6 +124,8 @@ extern "C" int tf_lsfg4_run(tf_lsfg4* f, tf_engine* e, const uint8_t* in, int in
+@@ -122,6 +124,12 @@ extern "C" int tf_lsfg4_run(tf_lsfg4* f, tf_engine* e, const uint8_t* in, int in
    if (!ok) return TF_ERR_ARGS;
 
    const uint64_t t0 = tf_ticks(), c0 = tf_pcycles();
-+  if (tf_vtcm_acquire(&f->vtcm, 4u << 20, 5000)) return TF_ERR_VTCM;
-+  f->pipe.resume((uint8_t*)f->vtcm.ptr);
++  if (f->shared) {
++    int rc = tf_vtcm_acquire(&f->vtcm, 4u << 20, 5000);
++    if (rc == TF_ERR_VTCM && !f->vtcm.ctx) rc = tf_vtcm_acquire(&f->vtcm, 4u << 20, 2000);
++    if (rc) return rc;
++  }
++  if (f->shared) f->pipe.resume((uint8_t*)f->vtcm.ptr);
    memset(f->pipe.spent, 0, sizeof f->pipe.spent);
    f->pipe.begin(io, (flags & TFR_RESET) != 0);
    // the unit's worker first: whether there is one decides the graph
-@@ -142,6 +146,8 @@ extern "C" int tf_lsfg4_run(tf_lsfg4* f, tf_engine* e, const uint8_t* in, int in
+@@ -142,6 +150,8 @@ extern "C" int tf_lsfg4_run(tf_lsfg4* f, tf_engine* e, const uint8_t* in, int in
    for (int k = 0; k < f->threads; k++) for (int s = 0; s < NSLOT; s++) { st[TFL_ST_PASS0 + s] += (int64_t)f->pipe.spent[k][s]; busy += (int64_t)f->pipe.spent[k][s]; }
    if (unit) for (int s = 0; s < NSLOT; s++) { const int64_t t = (int64_t)f->pipe.spent[f->threads][s]; st[TFL_ST_PASS0 + s] += t; st[TFL_ST_UNIT_TICKS] += t; }
    static_assert(TFL_ST_PASS0 + NSLOT <= TFR_ST_RAN, "the passes' statistics");
-+  if (done) f->pipe.history(true);
-+  if (tf_vtcm_release(&f->vtcm)) rc = TF_ERR_VTCM;
++  if (f->shared && done) f->pipe.history(true);
++  if (f->shared && tf_vtcm_release(&f->vtcm)) rc = TF_ERR_VTCM;
    st[TFF_ST_TOTAL] = (int64_t)(tf_ticks() - t0);
    st[TFF_ST_PCYCLES] = (int64_t)(tf_pcycles() - c0);
    st[TFR_ST_RAN] = !rc && f->pipe.generated();
@@ -103,12 +113,13 @@ diff --git a/host/lsfg_npu_local.c b/host/lsfg_npu_local.c
 index 8734bc0..98f05f2 100644
 --- a/host/lsfg_npu_local.c
 +++ b/host/lsfg_npu_local.c
-@@ -570,7 +570,7 @@ static int block_make(server *s, uint32_t w, uint32_t h) {
+@@ -570,7 +570,8 @@ static int block_make(server *s, uint32_t w, uint32_t h) {
  static int engine_make(server *s, uint32_t w, uint32_t h, const char *params, const uint8_t *blob, size_t blob_len) {
      lsfg_npu_engine_options fo;
      lsfg_npu_engine_default_options(&fo);
 -    fo.threads = 0;      // auto-scale from TFB_INFO hvx128 (up to 6 HVX threads)
-+    fo.vtcm_bytes = 4u << 20; fo.threads = 4;      // auto-scale from TFB_INFO hvx128 (up to 6 HVX threads)
++    fo.vtcm_bytes = s->log_ctx ? *(const unsigned *)s->log_ctx : 4u << 20;
++    fo.threads = 0;
      fo.out_f16 = 1;      // convert motion outputs to IEEE FP16 directly on HVX
      s->cur_corner = s->corner >= 0 ? s->corner : 2;   // auto starts at NOM_PLUS (2)
      s->corner_cool = 0; s->corner_t2_active = 0;

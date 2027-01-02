@@ -56,6 +56,9 @@ For per-game feedback and community support, please join the [decky-lsfg-vk Disc
 
 ## Credits
 
+- **[daniel-h-0 and the lsfg-hexagon contributors](https://github.com/daniel-h-0/lsfg-hexagon)** for the Hexagon DSP engine and host libraries used by both tiers
+- **[DroidDeck contributors](https://gitlab.com/droiddeck/DroidDeck)** for the DSP cost model and the tier selection and adaptive pacing references. See [Hexagon credits and licenses](native/hexagon/CREDITS.md).
+
 - **[PancakeTAS](https://lsfg-vk.dev/)** for creating the lsfg-vk Vulkan compatibility layer
 - **[Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/)** developers for the original frame generation technology
 - **[Deck Wizard](https://www.youtube.com/@DeckWizard)**  - Extensive community support including comprehensive guides, promotional content, thorough testing and feedback, custom artworks, and tutorial videos. His passionate advocacy and continuous support have been instrumental in this plugin's success.

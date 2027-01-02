@@ -79,7 +79,7 @@ export function ConfigurationSection({ config, onConfigChange, layerV21 = true, 
       <SliderField
         label={`${npu ? t("CONFIG_HEXAGON_FLOW", "Flow Scale") : "Flow Scale"} (${Math.round(config.flow_scale * 100)}%)`}
         description={npu && config.hexagon_mode === "hybrid4"
-          ? t("CONFIG_HEXAGON_FLOW4", "LSFG 4 caps motion at 768×432 (40% at 1080p). Higher settings have no further effect. Output stays full size.")
+          ? t("CONFIG_HEXAGON_FLOW4", "The effective scale depends on aspect ratio and available NPU memory. NPU upscaling can lower the limit. Output stays full size.")
           : npu ? t("CONFIG_HEXAGON_FLOW_DESC", "Lower values reduce motion estimation work but can increase ghosting. The NPU keeps at least 256 pixels on the shorter side. Output resolution stays the same.") : undefined}
         value={config.flow_scale} min={0.25} max={1} step={0.01}
         onChange={(value) => onConfigChange(FLOW_SCALE, value)}

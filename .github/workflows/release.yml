@@ -59,9 +59,18 @@ jobs:
           for file in launch probe layer.json libdecky_hexagon.so libthorflow_skel.so; do
             test -s "$root/bin/hexagon/$file"
           done
-          test -x "$root/bin/hexagon/probe"
+          for dir in "$root/bin/hexagon" "$root/bin/hexagon/hybrid"; do
+            test -x "$dir/probe"
+            test -s "$dir/libthorflow_skel.so"
+            test -s "$dir/libdecky_hexagon.so"
+          done
           test -s "$root/source/lsfg-hexagon/LICENSE"
+          test -s "$root/source/lsfg-hexagon/THIRD_PARTY_NOTICES.md"
+          test -s "$root/source/lsfg-hexagon/LICENSES/BacterIA-MIT.txt"
+          test -s "$root/source/hexagon/CREDITS.md"
+          test -s "$root/source/hexagon/lsfg_api.h"
           test -s "$root/source/hexagon/build_dsp.py"
+          test -s "$root/source/hexagon/hybrid/pyramid.h"
           jq -r '.remote_binary[] | "\(.sha256hash)  \(.name)"' package.json |
             (cd "$root/bin" && sha256sum -c -)
           sha256sum Decky.LSFG-VK.zip >> "$GITHUB_STEP_SUMMARY"

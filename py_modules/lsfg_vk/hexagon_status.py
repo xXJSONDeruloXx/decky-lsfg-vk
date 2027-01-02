@@ -45,9 +45,9 @@ def read_hexagon_status(home, appid):
                 result["timed"] = sample.get("timed") in (1, 2)
                 if sample.get("timed") == 2:
                     result["relative"] = True
-                flow = sample.get("flow_percent")
-                if type(flow) is int and 1 <= flow <= 100:
-                    result["flow_percent"] = flow
+            flow = sample.get("flow_percent")
+            if type(flow) is int and 1 <= flow <= 100:
+                result["flow_percent"] = flow
             for key, field, divisor in (("mean_us", "frame_ms", 1000),
                                         ("worst_us", "worst_ms", 1000),
                                         ("low_x10", "low_fps", 10)):

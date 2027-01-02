@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <sys/wait.h>
+#include "lsfg_npu_vtcm.h"
 #include <sys/mman.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -17,7 +18,7 @@ static void session(int sock,const lsfg_npu_local_config *cfg) {
     unsetenv("VELA_NPUSR");
     struct pollfd p={.fd=sock,.events=POLLIN};
     if (poll(&p,1,2000)<=0) return;
-    unsigned dims[5];
+    unsigned dims[7];
     struct iovec io={dims,sizeof dims};
     int fd;
     char control[CMSG_SPACE(sizeof fd)]={0};
@@ -30,7 +31,16 @@ static void session(int sock,const lsfg_npu_local_config *cfg) {
     if (w<640 || h<360 || w>1920 || h>1080 || (w|h)&1) return;
     unsigned fw=dims[2], fh=dims[3];
     int is4=getenv("DECKY_FG_MODEL") && !strcmp(getenv("DECKY_FG_MODEL"),"4");
-    if (fw>w || fh>h || (is4 ? (fw<64 || fh<64 || fw>768 || fh>432) : (fw<256 || fh<256))) return;
+    lsfg_npu_local_config local=*cfg;
+    if (!session_config(&local,dims[5]) || dims[6]>1 || (dims[6] && !is4)) return;
+    if (is4 && !dims[6]) {
+        local.dll_path=getenv("DECKY_FG_DLL31");
+        if (!local.dll_path || access(local.dll_path,R_OK)) return;
+        setenv("DECKY_FG_MODEL","3.1",1);
+    }
+    local.matrix_unit=dims[6] && dims[5]==8 && !getenv("DECKY_FG_NO_HMX");
+    if (fw>w || fh>h || !lsfg_npu_vtcm_workers(dims[6] ? LSFG_NPU_MODEL_4 : LSFG_NPU_MODEL_3,
+            fw,fh,1,(int64_t)dims[5]<<20)) return;
     struct stat st;
     int direct=dims[4]==1;
     size_t bytes=(size_t)w*h*4*(direct?9:4);
@@ -47,7 +57,7 @@ static void session(int sock,const lsfg_npu_local_config *cfg) {
     void *shared=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
     if (shared==MAP_FAILED) return;
     fg_log(direct?"Tier 1 shared DMA-BUF":"Tier 1 memfd copy");
-    if (!hybrid_session(cfg,sock,w,h,fw,fh,shared,direct?fd:-1)) fg_log("Hybrid host session failed");
+    if (!hybrid_session(&local,sock,w,h,fw,fh,shared,direct?fd:-1)) fg_log("Hybrid host session failed");
     munmap(shared,bytes);
 }
 

@@ -47,12 +47,25 @@ static int client_ready(int listener,int parent,int worker,int timeout) {
     return n>0 && (events[0].revents&POLLIN);
 }
 
+// The local server copies log_ctx and can outlive the socket handshake.
+static const unsigned shared_bytes=4u<<20, dedicated_bytes=8u<<20;
+static int session_config(lsfg_npu_local_config *cfg, unsigned mib) {
+    const char *max=getenv("DECKY_FG_VTCM");
+    if (mib!=4 && !(mib==8 && max && !strcmp(max,"8"))) return 0;
+    cfg->log_ctx=(void *)(mib==8 ? &dedicated_bytes : &shared_bytes);
+    return 1;
+}
 #ifdef DECKY_HYBRID
 #include "hybrid/service.h"
 #else
 static void handoff(int sock, const lsfg_npu_local_config *config) {
     if (!same_user(sock)) return;
-    int fd = lsfg_npu_local_connect(config);
+    unsigned mib;
+    struct pollfd wait={.fd=sock,.events=POLLIN};
+    lsfg_npu_local_config copy=*config;
+    if (poll(&wait,1,500)<=0 || recv(sock,&mib,sizeof mib,0)!=sizeof mib ||
+        !session_config(&copy,mib)) return;
+    int fd = lsfg_npu_local_connect(&copy);
     if (fd < 0) return;
     char control[CMSG_SPACE(sizeof(int))] = {0};
     struct iovec iov = {.iov_base = "H", .iov_len = 1};
@@ -151,15 +164,19 @@ int hybrid_connect(void) {
     return -1;
 }
 #ifndef DECKY_HYBRID
-lsfg_npu *host_open(void *ctx, uint32_t w, uint32_t h) {
+lsfg_npu *host_open(void *ctx, uint32_t w, uint32_t h, uint32_t model) {
+    if (model != LSFG_NPU_MODEL_3) return NULL;
     (void)ctx;
+    unsigned fg_budget_mib(void);
+    unsigned mib=fg_budget_mib();
     struct sockaddr_un addr = {0};
     if (!address(&addr, getenv("DECKY_FG_SOCKET"))) return NULL;
     int sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (sock < 0) return NULL;
     struct pollfd p = {.fd = sock, .events = POLLIN};
     int fd = -1;
-    if (!connect(sock, (void *)&addr, sizeof addr) && same_user(sock) && poll(&p, 1, 500) > 0) {
+    if (!connect(sock, (void *)&addr, sizeof addr) && same_user(sock) &&
+        send(sock,&mib,sizeof mib,MSG_NOSIGNAL)==sizeof mib && poll(&p, 1, 500) > 0) {
         char control[CMSG_SPACE(sizeof(int))] = {0}, tag;
         struct iovec iov = {.iov_base = &tag, .iov_len = 1};
         struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1,
@@ -171,7 +188,7 @@ lsfg_npu *host_open(void *ctx, uint32_t w, uint32_t h) {
         }
     }
     close(sock);
-    return fd < 0 ? NULL : lsfg_npu_open_fd(fd, w, h);
+    return fd < 0 ? NULL : lsfg_npu_open_fd(fd, w, h, model);
 }
 #endif
 #endif

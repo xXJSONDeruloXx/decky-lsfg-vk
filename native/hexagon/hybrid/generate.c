@@ -37,8 +37,7 @@ static int copy_result(Live *live,uint8_t *dst,const uint8_t *src,size_t stride,
     return sync_cpu(live->dma,DMA_BUF_SYNC_END|DMA_BUF_SYNC_WRITE);
 }
 
-static uint8_t *load_shader(int is4,const uint8_t **code,size_t *bytes) {
-    const char *path=getenv("DECKY_FG_VK_DLL");
+static uint8_t *read_resource(const char *path,unsigned id,size_t expected,const uint8_t **code,size_t *bytes) {
     if (!path) return NULL;
     FILE *f=fopen(path,"rb");
     if (!f) return NULL;
@@ -46,14 +45,20 @@ static uint8_t *load_shader(int is4,const uint8_t **code,size_t *bytes) {
     rewind(f);
     uint8_t *dll=size>0 && size<=67108864?malloc(size):NULL;
     if (!dll || fread(dll,1,size,f)!=(size_t)size ||
-        lnp_pe_resource(dll,size,is4?103:1,code,bytes,NULL) ||
-        *bytes!=(is4?10188:4944) || (uintptr_t)*code%4 || memcmp(*code,"\x03\x02\x23\x07",4)) {
+        lnp_pe_resource(dll,size,id,code,bytes,NULL) ||
+        *bytes!=expected || (uintptr_t)*code%4 || memcmp(*code,"\x03\x02\x23\x07",4)) {
         free(dll);
         dll=NULL;
     }
     fclose(f);
     return dll;
 }
+
+static uint8_t *load_shader(int is4,const uint8_t **code,size_t *bytes) {
+    return read_resource(getenv("DECKY_FG_VK_DLL"),is4?103:1,is4?10188:4944,code,bytes);
+}
+
+#include "pyramid.h"
 
 int check_shader(int is4) {
     const uint8_t *code;
@@ -139,6 +144,7 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
     VkPhysicalDeviceFeatures enabled={
         .robustBufferAccess=supported.features.robustBufferAccess,
         .shaderStorageImageWriteWithoutFormat=supported.features.shaderStorageImageWriteWithoutFormat,
+        .shaderStorageImageExtendedFormats=supported.features.shaderStorageImageExtendedFormats,
         .shaderImageGatherExtended=supported.features.shaderImageGatherExtended,
         .shaderSampledImageArrayDynamicIndexing=supported.features.shaderSampledImageArrayDynamicIndexing};
     const char *names[2];
@@ -157,6 +163,19 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
         device.pNext=&image;
         fg_log("Tier 1 robustImageAccess enabled");
     } else fg_log("Tier 1 driver lacks optional robust image access");
+    // Both passes write complete tiles, including partial groups at the edges.
+    const char *cpu=getenv("DECKY_FG_CPU_PYRAMID");
+    int want_mip=(robust.robustImageAccess2 || image.robustImageAccess) &&
+        (is4 || (enabled.shaderStorageImageExtendedFormats && (fw<w || fh<h))) &&
+        !(cpu && !strcmp(cpu,"1"));
+    if (is4 && want_mip) {
+        LOAD(vkGetPhysicalDeviceFormatProperties);
+        VkFormatProperties fmt;
+        vkGetPhysicalDeviceFormatProperties(gpu,VK_FORMAT_R8G8B8A8_UNORM,&fmt);
+        VkFormatFeatureFlags need=VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT|
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        want_mip=(fmt.optimalTilingFeatures&need)==need;
+    }
     VkImageCompressionControlEXT plain={INFO(IMAGE_COMPRESSION_CONTROL_EXT),
         .flags=VK_IMAGE_COMPRESSION_DISABLED_EXT};
     if (control.imageCompressionControl) {
@@ -233,10 +252,16 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
         // Avoid compression metadata for private images shared between the
         // transfer and compute stages. Leave swapchain images untouched.
         if (control.imageCompressionControl) ci.pNext=&plain;
+        if (i==3 && is4 && want_mip) ci.usage|=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         VkResult created=vkCreateImage(dev,&ci,NULL,&image);
         if (ci.pNext && (created==VK_ERROR_COMPRESSION_EXHAUSTED_EXT ||
                          created==VK_ERROR_FORMAT_NOT_SUPPORTED)) {
             ci.pNext=NULL;
+            created=vkCreateImage(dev,&ci,NULL,&image);
+        }
+        if (created && i==3 && is4 && want_mip) {
+            want_mip=0;
+            ci.usage&=~VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             created=vkCreateImage(dev,&ci,NULL,&image);
         }
         VK(created);
@@ -330,11 +355,18 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
     // fence covers the preceding upload and this pass's readback.
     VkFence complete;
     VK(vkCreateFence(dev,&(VkFenceCreateInfo){INFO(FENCE_CREATE_INFO)},NULL,&complete));
+    Pyramid mip={0};
+    int gpu_mip=want_mip && mip_init(&mip,live,lib,dev,&mem,q,images[2][0].sampler,
+                                    textures[3],w,h,buf,offsets[4],capacity);
+    if (!gpu_mip) mip_destroy(lib,dev,&mip);
+    fg_log(gpu_mip ? (is4 ? "GPU pyramid: Vulkan blit + lsfg-vk.dll 101" :
+                            "GPU pyramid: Lossless.dll 304") :
+           want_mip ? "GPU pyramid unavailable, using CPU NEON" : "CPU NEON pyramid");
     int resident=0;
     uint8_t *base=live->shared;
     int ready=1,ok=1;
     unsigned frame=0;
-    fg_log("Tier 1 overlapped original upload");
+    if (!gpu_mip) fg_log("Tier 1 overlapped original upload");
     fg_log(is4?"Tier 1 LSFG 4 ready":"Tier 1 LSFG 3.1 ready");
     if (send(live->sock,&ready,sizeof ready,MSG_NOSIGNAL)!=sizeof ready) return 0;
     for (;;) {
@@ -351,15 +383,32 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
         // Keep both originals in mapped Vulkan staging, replacing only the older one.
         params.current=frame&1;
         live->bgra=bgra;
-        pyramid(live,w,h);
+        if (gpu_mip) {
+            rgba(data+offsets[3]+params.current*bytes,live->shared,bytes,bgra);
+            if (!sync_cpu(live->dma,DMA_BUF_SYNC_END|DMA_BUF_SYNC_READ)) return 0;
+            if (!is4) {
+                // Resource 304 uses a distinct 32-byte block. Its sixth
+                // member starts at byte 24 (the first member is a uint2).
+                float mip_uniform[8]={[6]=params.scale};
+                memcpy(data,mip_uniform,sizeof mip_uniform);
+            }
+            VkCommandBuffer cmds[]={passes[params.current],mip.run[params.current]};
+            VK(vkQueueSubmit(queue,1,&(VkSubmitInfo){INFO(SUBMIT_INFO),.commandBufferCount=2,
+                .pCommandBuffers=cmds},complete));
+            VK(vkWaitForFences(dev,1,&complete,VK_TRUE,UINT64_MAX));
+            VK(vkResetFences(dev,1,&complete));
+            mip_copy(&mip,live,data);
+        } else pyramid(live,w,h);
         lsfg_npu_msg done={0};
         uint32_t ts=!is4 && count>1?LSFG_NPU_TS(1,count+1):0;
         if (!lsfg_npu_send_ts(live->npu,is4?LSFG_NPU_PLAN_L4:LSFG_NPU_PLAN_MOTION,frame,ts,0,0)) return 0;
         // Send the original to Adreno before waiting on the DSP. The maps
         // and uniforms occupy separate ranges of coherent staging memory.
-        rgba(data+offsets[3]+params.current*bytes,live->shared,bytes,bgra);
-        if (!sync_cpu(live->dma,DMA_BUF_SYNC_END|DMA_BUF_SYNC_READ)) return 0;
-        int uploading=count && frame;
+        if (!gpu_mip) {
+            rgba(data+offsets[3]+params.current*bytes,live->shared,bytes,bgra);
+            if (!sync_cpu(live->dma,DMA_BUF_SYNC_END|DMA_BUF_SYNC_READ)) return 0;
+        }
+        int uploading=!gpu_mip && count && frame;
         if (uploading) {
             cmd=passes[resident?params.current:2];
             VK(vkQueueSubmit(queue,1,&(VkSubmitInfo){INFO(SUBMIT_INFO),.commandBufferCount=1,.pCommandBuffers=&cmd},NULL));
@@ -431,6 +480,7 @@ static int process(Live *live,unsigned w,unsigned h,const uint8_t **maps) {
         ++frame;
         if (send(live->sock,&count,sizeof count,MSG_NOSIGNAL)!=sizeof count) break;
     }
+    mip_destroy(lib,dev,&mip);
     vkDestroyFence(dev,complete,NULL);
     vkDestroyCommandPool(dev,pool,NULL);
     vkDestroyPipeline(dev,pipe,NULL);

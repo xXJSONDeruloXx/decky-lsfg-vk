@@ -51,7 +51,7 @@ static int configure(void) {
     // Keep the engine's automatic power policy and allow sleep between calls.
     config.allow_sleep = 1;
 #ifdef DECKY_HYBRID
-    config.matrix_unit = 0;
+    config.matrix_unit = 0; // Only a dedicated LSFG 4 session can request HMX.
 #endif
     config.log = report;
     return config.dll_path && config.params_dir && getenv("DECKY_FG_DIR");
@@ -120,10 +120,25 @@ int main(int argc, char **argv) {
         report(NULL, why);
         return 3;
     }
+    int hw=(int)status.dsp.raw[14], target=(int)status.dsp.raw[15];
+    int arch=hw==0x79 ? 79 : hw==0x75 ? 75 : hw==0x73 ? 73 : 0;
+    fprintf(stderr,"[Decky Hexagon] DSP hardware 0x%x, loaded V%d\n",hw,target);
+    printf("decky_arch %d %d\n",arch,target);
+    int hvx=status.dsp.hvx128;
+    printf("decky_resources %d %d\n", status.dsp.vtcm_free >= (8u<<20) ? 8 : 4,
+           hvx<=0 ? 4 : hvx>6 ? 6 : hvx);
     report(NULL, "DSP and LSFG DLL probe passed");
     return 0;
 }
 #else
+// The pipe can reconnect on its own thread after the presenter has returned.
+static atomic_uint session_mib=4;
+static int session_l4;
+void fg_resources(unsigned mib, int l4) {
+    atomic_store(&session_mib,mib);
+    session_l4=l4;
+}
+unsigned fg_budget_mib(void) { return atomic_load(&session_mib); }
 #ifdef DECKY_HYBRID
 #include "hybrid/client.h"
 #else
@@ -150,7 +165,7 @@ unsigned fg_hvx_threads(void) {
     int n=worker ? lsfg_npu_pipe_threads(worker) : 0;
     return n>0 ? (unsigned)n : 4;
 }
-lsfg_npu *host_open(void *ctx, uint32_t w, uint32_t h);
+lsfg_npu *host_open(void *ctx, uint32_t w, uint32_t h, uint32_t model);
 static lsfg_npu_t2_buf frames[2 + LSFG_NPU_GENS];
 static uint64_t seq;
 static struct timespec started;
@@ -194,12 +209,13 @@ int fg_open(unsigned w, unsigned h, unsigned fw, unsigned fh) {
     }
     if (!lsfg_npu_pipe_start(worker)) return 0;
     char details[144];
-    snprintf(details, sizeof details, "Starting Tier 2 via host, image %ux%u, flow %ux%u, 4 MiB VTCM cap, 4 DSP workers",
-             w, h, fw, fh);
+    snprintf(details, sizeof details, "Starting Tier 2 via host, image %ux%u, flow %ux%u, %u MiB VTCM cap, auto HVX",
+             w, h, fw, fh, fg_budget_mib());
     fg_log(details);
     clock_gettime(CLOCK_MONOTONIC, &started);
     image_w = w;
     image_h = h;
+    flow.model = LSFG_NPU_MODEL_3;
     flow.w[0] = fw;
     flow.h[0] = fh;
     flow.ow = (fw + 3) / 4;
@@ -225,7 +241,7 @@ fail:
 
 int fg_ready(void) {
     if (use_hybrid) return hybrid_ready();
-    if (lsfg_npu_pipe_service(worker, &flow, 1, NULL, NULL))
+    if (lsfg_npu_pipe_service(worker, &flow, 1, NULL, NULL, NULL))
         return lsfg_npu_pipe_t2_ok(worker) ? 1 : -1;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);

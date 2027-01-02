@@ -97,27 +97,29 @@ static Options options(void) {
     return read_profile(getenv("LSFGVK_CONFIG"), getenv("SteamAppId"));
 }
 
-// v0.2.2 requires both axes >= 256. The DSP uses a single width ratio
-// for both axes, so raise the scale uniformly on small swapchains.
-#ifdef DECKY_HYBRID
-static int model4(void) {
-    const char *model = getenv("DECKY_FG_MODEL");
-    return model && !strcmp(model, "4");
-}
-#endif
+// CPU-only planner from the pinned lsfg-hexagon Tier 1 source. Its
+// model IDs are 0 (3.1) and 4 (4). Both layers link the same object.
+int lsfg_npu_vtcm_largest(uint32_t,uint32_t,uint32_t,int,int64_t,uint32_t *,uint32_t *);
+void fg_resources(unsigned,int);
 
-static VkExtent2D flow_extent(VkExtent2D image, unsigned percent) {
-    unsigned shorter = image.width < image.height ? image.width : image.height;
-    unsigned num = percent, den = 100;
+static int requested_l4(void) {
 #ifdef DECKY_HYBRID
-    if (model4()) {
-        if (image.width * num > 768 * den) { num = 768; den = image.width; }
-        if (image.height * num > 432 * den) { num = 432; den = image.height; }
-    } else
+    const char *model=getenv("DECKY_FG_MODEL");
+    return model && !strcmp(model,"4");
+#else
+    return 0;
 #endif
-    if (shorter * percent < 25600) { num = 256; den = shorter; }
-    return (VkExtent2D){(image.width * num + den / 2) / den,
-                        (image.height * num + den / 2) / den};
+}
+
+static VkExtent2D flow_extent(VkExtent2D image, unsigned percent, int l4, unsigned mib, int workers) {
+    unsigned shorter=image.width<image.height ? image.width : image.height;
+    unsigned num=percent, den=100;
+    if (!l4 && shorter*percent<25600) { num=256; den=shorter; }
+    unsigned w=(image.width*num+den/2)/den, h=(image.height*num+den/2)/den;
+    VkExtent2D out={0};
+    for (;workers>0;--workers)
+        if (lsfg_npu_vtcm_largest(l4 ? 4 : 0,w,h,workers,(int64_t)mib<<20,&out.width,&out.height)) break;
+    return out;
 }
 
 int fg_open(unsigned, unsigned, unsigned, unsigned);
@@ -317,6 +319,8 @@ static struct {
     VkQueue queue;
     VkExtent2D size, flow;
     unsigned pending_percent, configured_percent, applied_percent;
+    unsigned mib;
+    int shared_only, fallback31;
     FlowGovernor governor;
     RelativeTiming relative;
     uint64_t resize_at;
@@ -389,7 +393,7 @@ static void publish_status(const char *state, uint64_t now, double seconds) {
     if (fd>=0) {
         const char *model = "3.1";
 #ifdef DECKY_HYBRID
-        if (model4()) model = "4";
+        if (requested_l4() && !ctx.fallback31) model = "4";
         int tier = 1;
 #else
         int tier = ctx.fallback ? 1 : 2;
@@ -501,7 +505,12 @@ static int enabled(const char *key) {
     return flag && !strcmp(flag, "1");
 }
 
-static int vela_conflict(unsigned *faults) {
+static int upscaler_requested(void) {
+    const char *fsr=getenv("VELA_NPU"), *sr=getenv("VELA_NPUSR");
+    return (fsr && *fsr && strcmp(fsr,"0")) || (sr && *sr && strcmp(sr,"0"));
+}
+
+static int vela_conflict(unsigned *faults, int *sharing) {
     // Vela can add its flags after the Steam wrapper ran. Its FSR layer
     // sets VELA_NPU=1 even when Universal SR is in standby (model=off).
     if (enabled("VELA_NPUFG") || enabled("VELA_FG")) return 1;
@@ -517,7 +526,8 @@ static int vela_conflict(unsigned *faults) {
     }
     if (faults && fields == 2) *faults = errors + timeouts;
     fclose(file);
-    return clients > (unsigned)(enabled("VELA_NPU") || enabled("VELA_NPUSR"));
+    if (sharing && clients) *sharing=1;
+    return clients > (unsigned)upscaler_requested();
 }
 
 static int prepare(Device *d, VkSwapchainKHR chain, VkExtent2D size, int bgra) {
@@ -599,7 +609,7 @@ static VkResult CreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR 
                                    const VkAllocationCallbacks *a, VkSwapchainKHR *out) {
     Device *d = lookupDevice(dev, 0);
     VkSwapchainCreateInfoKHR ci = *info;
-    if (vela_conflict(NULL)) {
+    if (vela_conflict(NULL,NULL)) {
         fg_log("Vela frame generation or an extra NPU client detected, skipping Hexagon");
         return VK(d, CreateSwapchainKHR)(dev, info, a, out);
     }
@@ -1064,6 +1074,7 @@ static VkResult interpolate(Device *d, VkPresentInfoKHR *real, Batch *batch, con
     }
 #endif
     if (generated == -1) {
+        if (ctx.mib==8) ctx.shared_only=1;
 #ifndef DECKY_HYBRID
         if (!ctx.fallback && can_switch(now)) {
             tier_fallback(&ctx.budget,now,1);
@@ -1239,6 +1250,7 @@ static int active(void) {
             else {
                 if (ctx.running) { fg_async_stop(); fg_close(); }
                 ctx.running = 0;
+                ctx.shared_only=ctx.fallback31=0;
                 fg_log("Multiplier OFF: NPU released, original frames only");
             }
         }
@@ -1264,9 +1276,18 @@ static int active(void) {
             ctx.pending_percent = opts.flow_percent;
             ctx.resize_at = now + 500000000ULL;
         }
-        VkExtent2D flow = flow_extent(ctx.size, opts.flow_percent);
-        if (ctx.running && now >= ctx.resize_at &&
-            (ctx.flow.width != flow.width || ctx.flow.height != flow.height)) {
+        unsigned faults=ctx.fault_count;
+        int sharing=upscaler_requested() || enabled("DECKY_FG_SHARED");
+        int conflict=vela_conflict(&faults,&sharing);
+        // A late upscaler takes priority. Avoid oscillation if it goes idle.
+        if (sharing) ctx.shared_only=1;
+        const char *cap=getenv("DECKY_FG_VTCM"), *hvx=getenv("DECKY_FG_HVX");
+        unsigned mib=!ctx.shared_only && cap && !strcmp(cap,"8") ? 8 : 4;
+        int workers=hvx && hvx[0]>='1' && hvx[0]<='6' && !hvx[1] ? hvx[0]-'0' : 4;
+        int l4=requested_l4() && !ctx.fallback31;
+        VkExtent2D flow=flow_extent(ctx.size,opts.flow_percent,l4,mib,workers);
+        if (ctx.running && (ctx.mib!=mib || (now>=ctx.resize_at &&
+            (ctx.flow.width!=flow.width || ctx.flow.height!=flow.height)))) {
             fg_async_stop();
             fg_close();
             ctx.running = 0;
@@ -1286,8 +1307,6 @@ static int active(void) {
             ctx.rates=(RateWindow){0};
             fg_log("Flow scale changed, restarting NPU session");
         }
-        unsigned faults = ctx.fault_count;
-        int conflict = vela_conflict(&faults);
         int trouble = ctx.observed && faults > ctx.fault_count;
         ctx.observed = 1;
         ctx.fault_count = faults;
@@ -1295,7 +1314,14 @@ static int active(void) {
             if (ctx.running) retry("yielding to other NPU work", now);
             return 0;
         }
+        if (!flow.width || !flow.height) return 0;
         if (!ctx.running && now >= ctx.retry_at) {
+            ctx.mib=mib;
+            fg_resources(mib,l4);
+            char desc[160];
+            snprintf(desc,sizeof desc,"LSFG %s flow %ux%u for %ux%u, %u MiB cap, %d HVX available",
+                l4 ? "4" : "3.1",flow.width,flow.height,ctx.size.width,ctx.size.height,mib,workers);
+            fg_log(desc);
 #ifndef DECKY_HYBRID
             if (ctx.fallback)
 #endif
@@ -1325,7 +1351,7 @@ static int active(void) {
             ctx.exchange_ns=ctx.exchange_max=0;
             ctx.running = 1;
 #ifdef DECKY_HYBRID
-            fg_log(model4() ? "NPU session starting: LSFG 4 Tier 1" : "NPU session starting: LSFG 3.1 Tier 1");
+            fg_log(l4 ? "NPU session starting: LSFG 4 Tier 1" : "NPU session starting: LSFG 3.1 Tier 1");
 #else
             fg_log(ctx.fallback ? "NPU session starting: LSFG 3.1 Tier 1" : "NPU session starting: LSFG 3.1 Tier 2");
 #endif
@@ -1340,7 +1366,16 @@ static int active(void) {
         ctx.connected = 1;
     }
     if (ready < 0) {
-        ctx.exported=0; // retry through sealed memfd if the driver refused sharing
+        if (ctx.mib==8) {
+            ctx.shared_only=1;
+            fg_log("Dedicated startup failed, retrying with shared VTCM");
+        } else if (ctx.exported) {
+            ctx.exported=0; // try sealed memfd before giving up on this model
+        } else if (requested_l4() && !ctx.fallback31 && getenv("DECKY_FG_DLL31") &&
+                   !access(getenv("DECKY_FG_DLL31"),R_OK)) {
+            ctx.fallback31=1;
+            fg_log("LSFG 4 initialization failed, trying Tier 1 LSFG 3.1");
+        }
         retry("host unavailable, retry scheduled", now);
         return 0;
     }

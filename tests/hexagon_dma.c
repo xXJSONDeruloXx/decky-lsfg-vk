@@ -8,6 +8,12 @@
 #include <linux/dma-buf.h>
 #include "../native/hexagon/layer.c"
 
+// release() also tears down the worker. This staging test never opens one.
+void fg_async_stop(void) {}
+void fg_close(void) {}
+void fg_select_hybrid(int enable) { assert(!enable); }
+void fg_log(const char *line) { puts(line); }
+
 static PFN_vkGetDeviceProcAddr proc;
 static VkResult images(VkDevice dev,VkSwapchainKHR sc,uint32_t *n,VkImage *out) {
     *n=3;

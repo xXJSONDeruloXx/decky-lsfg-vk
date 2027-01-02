@@ -6,9 +6,10 @@ import json
 import os
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import urllib.request
 import zipfile
-from build_dsp import build
+from build_dsp import build, targets
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -50,22 +51,32 @@ def download(url, name, digest):
     return path
 
 
-engine = checkout("daniel-h-0/lsfg-hexagon", "v0.2.2", "984b772a1bc525eb90775a46e47ee87dd926b3db")
 vulkan = checkout("KhronosGroup/Vulkan-Headers", "v1.3.290", "b379292b2ab6df5771ba9870d53cf8b2c9295daf")
 from hybrid.build import REV
+# Both tiers must compile and ship the same pinned upstream sources.
+repo = CACHE / "lsfg-hexagon"
+if not repo.exists():
+    subprocess.run(["git", "init", repo], check=True)
 live = CACHE / "hybrid"
-if subprocess.run(["git", "cat-file", "-e", REV], cwd=engine).returncode:
-    subprocess.run(["git", "fetch", "--depth=1", "origin", REV], cwd=engine, check=True)
-subprocess.run([sys.executable, HERE / "hybrid/build.py", engine, vulkan, live, "--zig", ZIG], check=True)
+if subprocess.run(["git", "cat-file", "-e", REV], cwd=repo, stderr=subprocess.DEVNULL).returncode:
+    subprocess.run(["git", "fetch", "--depth=1", "https://github.com/daniel-h-0/lsfg-hexagon.git", REV], cwd=repo, check=True)
+subprocess.run([sys.executable, HERE / "hybrid/build.py", repo, vulkan, live, "--zig", ZIG], check=True)
 manifest = json.loads((HERE / "layer.json").read_text())
 manifest["layer"]["description"] = "Decky Hexagon Tier 1"
 (live / "layer.json").write_text(json.dumps(manifest))
 subprocess.run(["git", "archive", "--format=zip", "-o", live / "upstream.zip", REV],
-               cwd=engine, check=True)
-skel = build(ZIG, engine, CACHE)
+               cwd=repo, check=True)
+workspace = TemporaryDirectory(dir=CACHE)
+engine = Path(workspace.name)
+with zipfile.ZipFile(live / "upstream.zip") as upstream:
+    upstream.extractall(engine)
+skeletons = {}
+for arch, compiler in targets(ZIG):
+    name = ("" if arch == 73 else f"v{arch}/") + "libthorflow_skel.so"
+    skeletons[name] = build(compiler, engine, CACHE, arch=arch)
+    skeletons["hybrid/" + name] = live / name
 host = engine / "host"
-# v0.2.2 exposes the budget on engine_options, but not on local_config.
-# Apply the same 4 MiB cap as DroidDeck's NpuHost::shareVtcm, unconditionally.
+# The host passes a stable per-connection budget through the existing callback context.
 changes = {
     # Once the next timestamp is in flight, its predecessor is immutable.
     # Copy it into the layer's output bank while the DSP generates the next.
@@ -84,7 +95,7 @@ changes = {
         "} else {\n        rc = f->rpc->fastrpc_mmap(LSFG_NPU_RPC_CDSP, fd, NULL, 0, map_len, LSFG_NPU_FASTRPC_MAP_FD_NOMAP);",
         "} else {\n        rc = -1; /* use the mapped path below */"),
     "lsfg_npu_local.c": ("fo.corner = s->cur_corner;",
-                         "fo.threads = 4; fo.vtcm_bytes = LSFG_NPU_ENGINE_VTCM_NEED; fo.corner = s->cur_corner;"),
+                         "fo.vtcm_bytes = s->log_ctx ? *(const unsigned *)s->log_ctx : LSFG_NPU_ENGINE_VTCM_NEED; fo.corner = s->cur_corner;"),
     "lsfg_npu_rpc.c": ('void *lib = dlopen("libcdsprpc.so", RTLD_NOW);',
                        'void *lib = dlopen("libcdsprpc.so", RTLD_NOW);\n'
                        '    if (!lib) lib = dlopen("/usr/lib64/vela-npu/libcdsprpc.so", RTLD_NOW);\n'
@@ -119,9 +130,9 @@ subprocess.run([*flags, "-DPROBE", "-o", probe], check=True)
 subprocess.run([*flags, HERE / "layer.c", "-shared", "-fPIC", "-Wl,-z,nodelete", "-Wl,-z,defs",
                 "-o", layer], check=True)
 # Little-endian ELF e_machine values for EM_AARCH64 and EM_HEXAGON.
-for binary, machine in ((probe, 183), (layer, 183), (skel, 164),
+for binary, machine in ((probe, 183), (layer, 183),
                         (live / "probe", 183), (live / "libdecky_hexagon.so", 183),
-                        (live / "libthorflow_skel.so", 164)):
+                        *((path, 164) for path in skeletons.values())):
     with binary.open("rb") as f:
         header = f.read(20)
     if header[:4] != b"\x7fELF" or int.from_bytes(header[18:20], "little") != machine:
@@ -152,17 +163,20 @@ with zipfile.ZipFile(OUT, "a" if args.bundle else "w", compression=zipfile.ZIP_D
         for entry in json.loads((ROOT / "package.json").read_text(encoding="utf8"))["remote_binary"]:
             archive = download(entry["url"], entry["name"], entry["sha256hash"])
             add(archive, "bin/" + archive.name)
-    for path in (probe, skel, layer, HERE / "layer.json", HERE / "launch"):
+    for path in (probe, layer, HERE / "layer.json", HERE / "launch"):
         add(path, "bin/hexagon/" + path.name, 0o755 if path == probe else 0o644)
-    for name in ("probe", "libdecky_hexagon.so", "libthorflow_skel.so", "layer.json"):
+    for name, path in skeletons.items():
+        add(path, "bin/hexagon/" + name)
+    for name in ("probe", "libdecky_hexagon.so", "layer.json"):
         add(live / name, "bin/hexagon/hybrid/" + name, 0o755 if name == "probe" else 0o644)
-    add(live / "upstream.zip", "source/lsfg-hexagon-hybrid.zip")
     for path in (HERE / "hybrid").iterdir():
         if path.is_file():
             add(path, "source/hexagon/hybrid/" + path.name)
     for path in HERE.iterdir():
         if path.is_file():
             add(path, "source/hexagon/" + path.name)
-    for name in subprocess.check_output(["git", "ls-files"], cwd=engine, text=True).splitlines():
-        add(engine / name, "source/lsfg-hexagon/" + name)
+    for path in sorted(engine.rglob("*")):
+        if path.is_file():
+            add(path, "source/lsfg-hexagon/" + path.relative_to(engine).as_posix())
+workspace.cleanup()
 print(OUT)

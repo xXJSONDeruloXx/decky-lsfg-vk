@@ -44,6 +44,7 @@ case "$mode" in
         DECKY_FG_VK_DLL="$(dirname "$dll")/lsfg-vk.dll"
         DECKY_FG_MODEL=3.1
         if [ "$mode" = hybrid4 ]; then
+            export DECKY_FG_DLL31="$dll"
             dll="$DECKY_FG_VK_DLL"
             DECKY_FG_MODEL=4
         fi
@@ -71,13 +72,63 @@ run_probe() {
         timeout 12 "$probe" "$dir/probe"
     fi
 }
-if ! (
+check_model() (
     export ADSP_LIBRARY_PATH="$adsp" DSP_LIBRARY_PATH="$dsp"
     export DECKY_FG_DIR="$dir" DECKY_FG_CACHE="$cache" DECKY_FG_DLL="$dll"
     run_probe
-) >"$cache/probe.log" 2>&1; then
-    fallback "Probe failed, keeping GPU settings. See $cache/probe.log" "$@"
+)
+if ! resources=$(check_model 2>"$cache/probe.log"); then
+    if [ "$mode" = hybrid4 ] && [ -r "$DECKY_FG_DLL31" ]; then
+        dll="$DECKY_FG_DLL31"
+        export DECKY_FG_MODEL=3.1
+        echo "LSFG 4 probe failed, trying Tier 1 LSFG 3.1" >>"$cache/probe.log"
+        resources=$(check_model 2>>"$cache/probe.log") || fallback "Both model probes failed" "$@"
+    else
+        fallback "Probe failed, keeping GPU settings. See $cache/probe.log" "$@"
+    fi
 fi
+# Read only the two bounded numeric fields printed by the successful probe.
+detected=73
+export DECKY_FG_VTCM=4 DECKY_FG_HVX=4
+while read -r tag mib hvx; do
+    case "$tag:$mib:$hvx" in
+        decky_arch:75:73|decky_arch:79:73) detected=$mib ;;
+        decky_resources:[48]:[1-6]) DECKY_FG_VTCM=$mib; DECKY_FG_HVX=$hvx ;;
+    esac
+done <<EOF
+$resources
+EOF
+printf 'VTCM cap %s MiB, HVX worker limit %s\n' "$DECKY_FG_VTCM" "$DECKY_FG_HVX" >>"$cache/probe.log"
+# Bootstrap with V73. Never try a higher ISA based on the phone name,
+# a cached log or an environment override. Verify each helper separately.
+select_dsp() (
+    base=$1
+    variant="$base/v$detected"
+    if [ "$detected" != 73 ] && [ "${DECKY_FG_FORCE_V73:-0}" != 1 ] &&
+       [ -r "$variant/libthorflow_skel.so" ]; then
+        if [ "$base" != "$dir" ]; then export DECKY_FG_MODEL=3.1; fi
+        dir=$base
+        probe="$base/probe"
+        [ -x "$probe" ] || probe=/lib/ld-linux-aarch64.so.1
+        adsp="$variant;$base;$adsp"
+        dsp="$variant;$base;$dsp"
+        if check=$(check_model 2>>"$cache/probe.log") &&
+           printf '%s\n' "$check" | awk -v arch="$detected" '
+               $0 == "decky_arch " arch " " arch { ok=1 }
+               END { exit !ok }'; then
+            printf '%s\n' "$variant"
+            exit 0
+        fi
+        echo "V$detected verification failed for $base, using V73" >>"$cache/probe.log"
+    fi
+    printf '%s\n' "$base"
+)
+selected=$(select_dsp "$dir")
+if [ "$selected" != "$dir" ]; then
+    adsp="$selected;$adsp"
+    dsp="$selected;$dsp"
+fi
+echo "DSP selected: $selected" >>"$cache/probe.log"
 export ADSP_LIBRARY_PATH="$adsp" DSP_LIBRARY_PATH="$dsp"
 export DECKY_FG_DIR="$dir" DECKY_FG_CACHE="$cache" DECKY_FG_DLL="$dll"
 export DISABLE_LSFGVK=1
@@ -97,7 +148,10 @@ case "$mode" in
         standby="$dir/hybrid"
         shader="$(dirname "$dll")/lsfg-vk.dll"
         if [ -r "$shader" ] && [ -r "$standby/libthorflow_skel.so" ] && [ -r "$standby/probe" ]; then
-            export DECKY_FG_VK_DLL="$shader" DECKY_FG_STANDBY_DIR="$standby"
+            export DECKY_FG_VK_DLL="$shader"
+            DECKY_FG_STANDBY_DIR=$(select_dsp "$standby")
+            export DECKY_FG_STANDBY_DIR
+            echo "Standby DSP selected: $DECKY_FG_STANDBY_DIR" >>"$cache/probe.log"
             if [ -x "$standby/probe" ]; then
                 set -- "$standby/probe" --standby "$@"
             elif [ -x /lib/ld-linux-aarch64.so.1 ]; then
